@@ -22,10 +22,9 @@ namespace Nexus::core{
         static_assert(N > 0, "MemoryPool size must be greater than 0");
         static_assert(sizeof(T) >= sizeof(void*), "MemoryPool element size must be greater than or equal to pointer size for intrusive free list");
 
-        // we align the struct to 128 bytes because cache line size is 128 bytes, so we want to avoid false sharing and cache line contention
-        // we align the struct to the max of 128 bytes and the alignment of T because if T is larger than 128 bytes, we want to align the struct to the alignment of T
-        // Mac Os has a cache line of 128 bytes, if hardware has cache line of 64 bytes then we change alignment to 64
-        // If we overalign, we waste memory but we avoid facing false sharing
+        // Every slot starts at the beginning of a cache line (128 bytes on Apple Silicon, 64 bytes on x86 -> change to 64 there)
+        // Main purpose: prevent line straddling (an object starting in one cache line and ending in the next)
+        // we must never give T less alignment than it requires, otherwise placing a T in the slot is undefined behaviour
         struct alignas((alignof(T) > 128U) ? alignof(T) : 128U) Slot{
             std::array<std::byte, sizeof(T)> storage{};
         };

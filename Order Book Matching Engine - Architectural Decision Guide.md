@@ -211,7 +211,15 @@ What it buys:
 - **No line straddling:** a slot never touches more lines than its size requires.
 - **No false sharing:** two threads using neighbouring slots never fight over one line.
 
-⚠ **Trade-off to be aware of:** the pool is single-threaded (3.9), so **false sharing can't happen inside it**, and the padding mostly wastes memory. A 24-byte `Order` uses 128 bytes per slot (81% padding), which means fewer orders fit in cache. It's a safe default, but packing tightly is often faster for single-threaded access. **Measure both** once the engine works. The bigger gain is shaping `Order` to fit a cache line exactly.
+⚠ **Trade-off to be aware of:** the pool is single-threaded (3.9), so **false sharing can't happen inside it**, and the padding mostly wastes memory. A 24-byte `T` uses 128 bytes per slot (81% padding), which means fewer orders fit in cache. It's a safe default, but packing tightly is often faster for single-threaded access. **Measure both** once the engine works. The bigger gain is shaping `Order` to fit a cache line exactly.
+
+**Why keep 128 even on x86?** Aligning to 128 is never *worse* on x86:
+- 128 is a multiple of 64, so every slot also starts on a 64-byte boundary. A T still uses the minimum number of 64-byte lines and never straddles an extra one.
+- Intel's **adjacent-line prefetcher** often fetches 64-byte lines in 128-byte-aligned pairs, which is why many low-latency libraries (for example Facebook's Folly) separate data at 128 bytes on x86 too.
+- Switching to 64 would make things **worse** on Apple Silicon: a slot could start halfway through a 128-byte line and straddle two.
+- The only cost on x86 is memory for small T. For `Order` (already 128 bytes) it costs nothing.
+
+So 128 is a good single value for both platforms. A per-platform constant is only worth it if memory for small T becomes a concern.
 
 ### 3.5 Free list: O(1) allocate and deallocate
 - The free list is a singly linked list of unused slots.
@@ -250,25 +258,299 @@ if (free_list_head_ == nullptr) [[unlikely]] { return nullptr; }
 
 ---
 
-## 4. SPSC queue
+## 4. SPSC queue (`src/core/spsc_queue.h`)
+
+### 4.1 Why an SPSC queue
+- **S**ingle **P**roducer, **S**ingle **C**onsumer: exactly **one** thread pushes and exactly **one** thread pops.
+- Nexus will have several threads (for example a network gateway thread receiving orders and the engine thread matching them). They need a way to hand data to each other.
+- A queue protected by a mutex would work, but:
+  - taking a lock costs time even when nobody else wants it,
+  - when the other thread *does* hold it, you wait for an **unbounded** amount of time (it may even be descheduled by the OS),
+  - both cost latency on the hot path.
+- With only one writer per piece of shared state, the queue needs **no locks and no compare-and-swap**:
+  - the **producer** is the only one that writes slots and the `tail` cursor,
+  - the **consumer** is the only one that writes the `head` cursor,
+  - a slot is only read by the consumer **after** the producer has finished writing it.
+- Each thread just does plain atomic loads and stores. It's the cheapest correct way to move data between two threads.
+
+### 4.2 Ring buffer with power-of-two capacity
+```cpp
+static_assert((N & (N - 1U)) == 0U, "SPSCQueue size must be a power of 2");
+static constexpr std::size_t MASK = N - 1U;
+buffer_[tail & MASK] = value;
+```
+- The queue is a **ring buffer**: a fixed `std::array<T, N>` reused in a circle. It's allocated once and there's no allocation on push or pop.
+- The cursors keep counting up forever, and the slot index is `cursor % N`.
+- **Why a power of two:** `%` compiles to a division, which takes tens of cycles. When N is a power of two, `cursor % N == cursor & (N - 1)`, a single-cycle bitwise AND. With N = 8 (MASK = `0b0111`):
+
+  | cursor | `cursor & MASK` | slot |
+  |---|---|---|
+  | 5 (`0b0101`) | `0b0101` | 5 |
+  | 8 (`0b1000`) | `0b0000` | 0 (wrapped around) |
+  | 13 (`0b1101`) | `0b0101` | 5 |
+
+- **Why `N & (N - 1) == 0` tests it:** a power of two has exactly one `1` bit (`0b1000`). Subtracting 1 flips it and every bit below it (`0b0111`), so the AND is 0. Any other number keeps at least one bit in common.
+- This is where making `N` a template parameter (3.3) **really pays off**: `MASK` is a compile-time constant baked into the instruction.
+
+### 4.3 Each cursor on its own cache line
+```cpp
+struct alignas(128) Cursor {
+    std::atomic<std::uint64_t> value{0};
+};
+Cursor head_{};  // written by the consumer only
+Cursor tail_{};  // written by the producer only
+```
+- `head` and `tail` are 8 bytes each. Without the alignment they would sit side by side in **one** cache line.
+- The producer writes `tail` on every push and the consumer writes `head` on every pop, from **different cores**.
+- A core must own a cache line exclusively to write to it. So each write steals the line from the other core, and the other core's next access misses. The line bounces back and forth on every operation (**false sharing**), even though the two threads never touch the same variable.
+- `alignas(128)` puts each cursor at the start of its **own** 128-byte line (the cache line size on Apple Silicon, and also a good choice on x86 because of Intel's adjacent-line prefetch).
+- ⚠ **Compare with the memory pool (3.4):** there, false sharing *couldn't* happen because the pool is single-threaded. Here it **would** happen, because two threads write the two cursors. This is the textbook case alignment is meant for.
+
+### 4.4 Atomics: no torn reads, no data races
+- A **data race** is two threads accessing the same memory at the same time, at least one writing, without synchronisation. In C++ that's **undefined behaviour**: the compiler may assume it never happens and optimise accordingly (for example keeping the value in a register and never re-reading it).
+- `std::atomic<std::uint64_t>` guarantees:
+  1. **Indivisibility:** a reader sees either the old value or the new one, never half of each (a "torn" read).
+  2. **Visibility:** the compiler must actually perform the load or store in memory. It can't cache the value in a register forever or optimise it away.
+  3. **Ordering control** through the `std::memory_order` argument (4.5).
+- On both x86 and ARM, an aligned 8-byte atomic load or store is lock-free: an ordinary instruction plus, depending on the ordering, a little extra constraint.
+
+### 4.5 Release/acquire: making the item's data visible
+The core problem: the producer does **two** things, writing the item into the slot and then advancing `tail`. The consumer must never see the new `tail` *before* the item's bytes are in place.
+
+- ⚠ **Both the compiler and the CPU can reorder memory operations.** The compiler reorders for optimisation; the CPU reorders through store buffers and out-of-order execution. **ARM (your Mac) reorders much more aggressively than x86**, so code missing the right ordering may appear to work on x86 and fail on your Mac.
+- `memory_order_release` on a **store** means *every read and write I did before this store becomes visible before the store itself*. "I'm done, publish."
+- `memory_order_acquire` on a **load** means *nothing I do after this load may be moved before it*. And if this load sees a value written by a release store, I see everything that thread did before it.
+- Together they form a **happens-before** link:
+
+```
+Producer (push)                              Consumer (pop)
+buffer_[tail & MASK] = value;   ─┐
+tail_.store(tail + 1, release); ─┴─ sync ─→  tail = tail_.load(acquire);
+                                             value = buffer_[head & MASK];   // guaranteed to see the full item
+```
+
+- ⚠ **The pairing works in both directions.** It doesn't only protect the item going from producer to consumer:
+  - **In `pop`:** acquire on `tail` pairs with the producer's release on `tail`, meaning *the producer has finished writing this slot, so I can read it*.
+  - **In `push`:** acquire on `head` pairs with the consumer's release on `head`, meaning *the consumer has finished **reading** this slot, so I can safely overwrite it*. Without it, the producer could overwrite a slot while the consumer is still copying out of it.
+- **Why not the default (`memory_order_seq_cst`)?** Sequential consistency adds a single global order of all atomic operations across all threads. That needs heavier instructions or fences (for example `xchg` / `mfence` for stores on x86). The SPSC queue only needs pairwise producer–consumer ordering, so release/acquire is enough and cheaper.
+
+### 4.6 Relaxed loads of your own cursor
+```cpp
+const auto tail = tail_.value.load(std::memory_order_relaxed);  // in push
+const auto head = head_.value.load(std::memory_order_relaxed);  // in pop
+```
+- `memory_order_relaxed` still gives atomicity (no torn read) but **no ordering guarantees**.
+- That's safe here because each thread loads its **own** cursor, which **only it ever writes**. There's no other thread's work to synchronise with, so the thread always sees its own latest write.
+- It's the cheapest atomic load, so it compiles to a plain load instruction.
+- General rule: use the **weakest ordering that's still correct**, and write down *why* it's correct, because memory-ordering bugs are some of the hardest to reproduce.
+
+### 4.7 `[[unlikely]]` on full and empty
+```cpp
+if (tail - head == N) [[unlikely]] { return false; }  // full
+if (tail == head)     [[unlikely]] { return false; }  // empty
+```
+- Same idea as the memory pool (3.8): the compiler places the rare branch out of line, so the normal path (there's room, there's data) is a straight run of instructions.
+- It assumes a queue that's **rarely full or empty**. A consumer that spins on an often-empty queue makes "empty" the *common* case, so check the hint still matches reality once the threads are wired up. A wrong hint makes the common path slower.
+
+### 4.8 `bool pop(T&)` instead of `std::optional<T>`
+```cpp
+bool pop(T& value) noexcept;
+```
+- `pop` reports success as a `bool` and writes the item into a variable the **caller** provides.
+- The alternative `std::optional<T> pop()` returns a T plus an "is present" flag (plus padding) by value. For small, trivially copyable T, compilers often handle it well, but the out-parameter style:
+  - lets the caller **reuse the same variable** in a tight loop,
+  - keeps the return value a single register-sized `bool`,
+  - is the common style in low-latency code (and works without exceptions).
+- ⚠ The reference doesn't avoid the copy. `value = buffer_[head & MASK];` **does copy** the item, exactly once, from the ring buffer into the caller's variable. It has to: the slot is about to be handed back to the producer and overwritten. What the reference avoids is a second copy or temporary on the way out.
+
+### 4.9 `[[nodiscard]]`
+```cpp
+[[nodiscard]] bool empty() const noexcept;
+```
+- C++17 attribute: the compiler **warns** if a caller ignores the return value.
+- It catches bugs such as calling `queue.empty();` and thinking it empties the queue, or calling `push(x);` and never checking whether it failed.
+- Use it on any function whose return value is the whole point (queries, `allocate()`, `push` / `pop` results).
 
 ---
 
-## 5. Order book (to come)
+## 5. Order (`src/matching/order.h`)
+
+### 5.1 Price-time priority
+The matching rule that decides **who trades first**:
+1. **Price priority:** the best price always trades first. For buys that's the **highest** bid, for sells the **lowest** ask.
+2. **Time priority:** among orders at the *same* price, the **oldest** order trades first (first in, first out).
+
+Example: asks at $10.01 (Alice, 9:00) and $10.00 (Bob, 9:05), then a buy at $10.01 arrives. Bob trades first: his price is better, even though Alice was earlier.
+
+Prices get priority because that's fair to the incoming order (best deal). Time priority rewards whoever committed liquidity first and gives traders an incentive to post early.
+
+### 5.2 The O(1) requirements drive the data structures
+Every operation the engine does all day has to be **constant time**:
+
+| Operation | How often | Structure that makes it O(1) |
+|---|---|---|
+| Add an order to the back of its price level | every new resting order | intrusive linked list with a `tail` pointer |
+| Take the oldest order at the best price | every match | `head` pointer of the level |
+| Cancel an order by `OrderId` | very often (most orders are cancelled, not filled) | **hash map** `OrderId → Order*`, then unlink from the list |
+
+- Cancels are the reason a plain queue isn't enough. A queue only removes from the front, but cancels remove from **anywhere**. Without the hash map, finding the order would mean scanning the level (O(n)).
+
+### 5.3 One flat struct, no polymorphism
+An "object-oriented" design might use a class hierarchy:
+```cpp
+struct Order       { virtual void on_match(...) = 0; };
+struct LimitOrder   : Order { ... };
+struct IcebergOrder : Order { ... };
+struct StopOrder    : Order { ... };
+```
+Nexus instead uses **one struct with every field any order type needs**, and a `type` field to tell them apart:
+```cpp
+struct Order { core::OrderType type; core::Quantity display_quantity; core::Price trigger_price; ... };
+bool is_stop_order() const noexcept { return type == STOP || type == STOP_LIMIT; }
+```
+- Every order has the **same size**, so every order fits the same memory pool slot. A hierarchy would have different sizes per type.
+- Behaviour is a cheap `switch` / `if` on a 1-byte field the CPU has already loaded, not a virtual call (5.4).
+- Unused fields (for example `trigger_price` on a plain limit order) waste a few bytes. That's the price of a uniform layout, and it's usually worth it.
+
+### 5.4 What a vtable is, and why it's undesirable here
+**What it is:**
+- When a class has `virtual` functions, the compiler creates **one table per class** in the program's read-only data: the **vtable**, an array of pointers to that class's versions of the virtual functions.
+- Every **object** of that class gets a hidden extra field, the **vptr** (vtable pointer), usually at offset 0. It points to its class's vtable. That's how `order->on_match()` knows whether to run the limit or the iceberg version.
+
+```
+IcebergOrder object                    IcebergOrder vtable (one per class)
+[ vptr ──────────────────────────────→ [ &IcebergOrder::on_match ]
+  id                                   [ &IcebergOrder::on_cancel ]
+  price ... ]
+```
+
+**What a virtual call costs:**
+1. Load the vptr from the object.
+2. Load the function pointer from the vtable, a **different** memory location that may be a cache miss.
+3. Make an **indirect call** to that address. The CPU must *predict* the target; if order types arrive mixed, it mispredicts often (around 15–20 cycles each).
+4. The compiler usually **can't inline** a virtual call, since it doesn't know the target at compile time. That blocks all the optimisations inlining enables.
+
+**Why it's especially bad for Nexus:**
+- **+8 bytes per order** for the vptr, which pushes the struct towards an extra cache line.
+- **Not trivially copyable.** A class with virtual functions has a non-trivial copy constructor (the vptr must be set correctly), so orders could no longer be `memcpy`'d into SPSC queues or network messages (2.6).
+- **The vptr is meaningless outside the process.** It's a raw address in *this* program's memory, so it can't be sent over the network or written to a journal for replay.
+- **Different sizes per subclass** don't fit fixed-size pool slots, and push you back towards heap allocation (3.1).
+
+**The `static_assert` that guards against it:**
+```cpp
+static_assert(std::is_standard_layout_v<Order>);
+```
+- A **standard-layout** type has no virtual functions, no virtual base classes and the same access control on all members. Its memory layout is exactly the fields you wrote, in order, plus padding, with **no hidden members**.
+- If someone later adds a `virtual` function to `Order`, this assertion **fails the build** instead of silently adding a vptr and breaking the layout.
+
+### 5.5 Field order decides layout and cache behaviour
+Exact layout of the current `Order` (from the compiler's layout dump):
+
+| Bytes | Field | Bytes | Field |
+|---|---|---|---|
+| 0–7 | `id` | 48–55 | `timestamp` |
+| 8 | `side` | 56 | `type` |
+| **9–15** | *padding (7)* | 57 | `status` |
+| 16–23 | `price` | **58–59** | *padding (2)* |
+| 24–27 | `quantity` | 60–63 | `participant_id` |
+| 28–31 | `original_quantity` | 64–71 | `trigger_price` |
+| 32–35 | `display_quantity` | 72–79 | `prev` |
+| 36–39 | `hidden_quantity` | 80–87 | `next` |
+| 40–43 | `peak_quantity` | 88–95 | `parent_level` |
+| **44–47** | *padding (4)* | **96–127** | *tail padding (32)* |
+
+- 83 bytes of data, 13 bytes of padding between fields, 32 bytes of tail padding. `sizeof(Order) == 128`, `alignof(Order) == 64`.
+- Padding between fields comes from **declaration order**: a 1-byte `side` followed by an 8-byte `price` forces 7 bytes of padding. Grouping fields from largest to smallest removes almost all of it (2.7).
+- Tail padding comes from `alignas(64)`: the size must be a multiple of 64, and the next multiple after 96 is 128. **Reordering can't remove tail padding**, only move padding around. To get below 128 bytes, the data itself has to shrink below 64 bytes.
+
+**On your Mac (128-byte lines):** an Order inside the memory pool starts on a 128-byte boundary (`Slot` is `alignas(128)`), so the whole Order is **one cache line**. Touching any field brings in every other field, so field proximity doesn't matter.
+
+**On x86 (64-byte lines):** the Order spans **two lines**. When matching walks a price level it touches `quantity`, `next` and friends on every order, so you want all of those **hot** fields in the first 64 bytes, and rarely used **cold** fields (`timestamp`, `trigger_price`, `original_quantity`) after them. In the current order, `prev`, `next` and `parent_level` sit at 72–95, in the second line.
+
+**What about adjacent-line prefetching?** Intel CPUs often fetch a 64-byte line's 128-byte-aligned "buddy" automatically, which makes the two-line cost smaller than it looks. But:
+- the buddy line goes into **L2, not L1**, so touching it is still an L1 miss (about 14 cycles instead of about 4),
+- the prefetcher is a **hint**: it's throttled when memory bandwidth is busy and is often disabled on low-latency servers for predictability,
+- the cold half still occupies cache space, so fewer orders fit.
+
+**Order of value:** shrink or split the struct (cold fields in a separate array, so the hot Order fits 64 bytes) > reorder the fields (hot first) > nothing. Benchmark before and after; cache behaviour is hard to predict from first principles.
+
+### 5.6 Intrusive links: the order *is* the list node
+```cpp
+Order* prev{nullptr};
+Order* next{nullptr};
+Level* parent_level{nullptr};
+```
+- A non-intrusive list (`std::list<Order>` or `std::list<Order*>`) allocates a **separate node** per element on the heap, with the links stored next to a pointer to (or copy of) the data. That breaks the no-allocation rule (3.1) and adds an extra pointer hop to reach the order.
+- An **intrusive** list stores the links **inside the object itself**. The Order already lives in a pool slot, so linking it into a level costs **zero allocations**, just pointer writes.
+- It's the same idea as the memory pool's intrusive free list (3.6), applied to the order book.
+- `parent_level` is the back-pointer that lets a cancel reach the order's price level in O(1), without searching the book.
+
+---
+
+## 6. Level (`src/matching/level.h`)
+
+### 6.1 A price level is an intrusive doubly linked FIFO queue
+```cpp
+struct alignas(64) Level {
+    core::Price price;
+    core::Quantity total_quantity;
+    std::uint32_t order_count;
+    Order* head;  // oldest, matches first
+    Order* tail;  // newest, joins here
+};
+```
+- One `Level` per price on each side of the book. It holds every resting order at that price **in arrival order**, which is exactly time priority (5.1).
+- **`head` = the oldest order** (next to trade), **`tail` = the newest** (where new orders join).
+- **Why a linked list and not `std::vector` / `std::deque`?**
+  - Cancels remove orders from the **middle**. A vector would need to shift every later element (O(n)); a linked list just re-links two neighbours (O(1)).
+  - Orders already live in pool slots, so an **intrusive** list (5.6) links them without copying or allocating anything.
+  - A vector would also invalidate pointers when it grows, which breaks the `OrderId → Order*` hash map.
+- **Why *doubly* linked?** To unlink an order you need its **previous** node. With only `next` you'd have to walk from `head` to find it (O(n)). `prev` makes removal from anywhere O(1).
+- **The trade-off: pointer chasing.** Walking a list means following `next` to wherever that order happens to be in memory, which can be a cache miss per order. A contiguous array would be friendlier to the prefetcher. Engines accept this because O(1) cancels matter more, and keeping orders in one compact pool keeps them reasonably close in memory.
+
+---
+
+## 7. Clocks (`src/core/clock.h`)
+
+### 7.1 Two clocks for two different jobs
+
+| | `LogicalClock` | `steady_clock` (`now_ns()`) |
+|---|---|---|
+| What it is | a counter: `++current_` | real elapsed nanoseconds from the OS |
+| Gives you | a **deterministic order** of events | **real time** durations |
+| Same input replayed → same values? | **yes** | no |
+| Used by | sequencer, matching engine, business logic | TCP gateway heartbeats, timeouts, journal flush policy |
+
+- **`LogicalClock`** answers "**which event came first?**". Every state-changing event gets the next number. Matching, time priority and sequence numbers depend on it.
+- **`steady_clock`** answers "**how much real time has passed?**". "No heartbeat from this client for 5 seconds, disconnect it" needs real time; a counter can't tell you that.
+
+### 7.2 Why business logic needs determinism
+- An exchange must be able to **replay** its input log (the journal) and arrive at the **exact same** book, trades and outputs, for crash recovery, auditing, debugging and running a backup engine in sync.
+- If matching used real time, replaying the same orders at a different speed (faster from a file, slower on a loaded machine) would produce **different timestamps**, and potentially different decisions.
+- The logical clock depends only on the **sequence of inputs**, so the same input always produces the same output.
+
+### 7.3 Monotonic clock vs wall clock
+- A **wall clock** (`std::chrono::system_clock`) shows calendar time, the time on your watch. It can **jump backwards or forwards**: an admin changes the system time, NTP corrects drift, or daylight-saving settings change. Measuring `end - start` across a jump can give a **negative** duration or a huge spike.
+- A **monotonic clock** (`std::chrono::steady_clock`) **never goes backwards**. It only measures elapsed time, which is what timeouts and latency measurements need.
+- ⚠ The comment says "we need a **wall clock** that is monotonic". It's the other way around: a wall clock is **not** monotonic, which is exactly why `steady_clock` is used instead of `system_clock`.
+- `steady_clock`'s starting point is **arbitrary** (usually machine boot). Its values are meaningful only as **differences** on the same machine during the same run. They can't be compared across machines or restarts, and they aren't calendar timestamps for trade reports.
+
+---
+
+## 8. Order book (to come)
 *Fill in as you go through the video. Questions to answer:*
-- What data structure holds price levels? (`std::map`, a flat sorted array, or an array indexed by price tick?) What's the trade-off in cache behaviour?
-- How are orders queued within a level (FIFO for time priority)? Intrusive doubly linked list?
-- How does cancel find an order in O(1)? (`OrderId` → pointer map)
-- How is best bid/ask tracked?
+- What data structure holds the price levels of each side? (`std::map`, a flat sorted array, or an array indexed by price tick?) What's the trade-off in cache behaviour?
+- Where does the `OrderId → Order*` map live, and what kind of hash map is used?
+- How is best bid/ask tracked as levels empty out?
 
-## 6. Matching engine (to come)
+## 9. Matching engine (to come)
 *Questions to answer:*
-- Price-time priority: how does an incoming order walk the opposite side?
+- How does an incoming order walk the opposite side under price-time priority (5.1)?
 - How does each `OrderType` (market, IOC, FOK, post-only, iceberg, stop) behave on match?
-- What events are emitted (ack, fill, cancel, reject), and how do sequence numbers make it deterministic and replayable?
+- What events are emitted (ack, fill, cancel, reject), and how do sequence numbers and the logical clock (7.1) make it deterministic and replayable?
 
-## 7. Benchmarking and verification (to come)
-- Google Benchmark through FetchContent (section 1.3).
+## 10. Benchmarking and verification (to come)
+- Google Benchmark through FetchContent (1.3).
 - Measure **percentiles** (p50, p99, p99.9), not just the mean.
 - Always benchmark a **Release** build (1.7).
 
@@ -287,3 +569,11 @@ if (free_list_head_ == nullptr) [[unlikely]] { return nullptr; }
 | false sharing | two threads write different data in the same cache line, so the cores keep stealing it from each other |
 | `[[likely]]` / `[[unlikely]]` | branch hint that mainly affects code layout |
 | `memory_order_release` / `acquire` | publish data on one thread / safely observe it on another |
+| `memory_order_relaxed` | atomic (no torn reads) but no ordering; safe for a cursor only this thread writes |
+| happens-before | the guarantee a release store + acquire load creates: everything before the release is visible after the acquire |
+| data race | unsynchronised concurrent access with at least one write; undefined behaviour in C++ |
+| vtable / vptr | per-class table of virtual function pointers / hidden per-object pointer to it |
+| standard layout | no virtual functions or hidden members; layout is exactly the declared fields plus padding |
+| intrusive list | the links live inside the element itself, so no separate node allocations |
+| logical clock | a counter giving a deterministic order of events |
+| monotonic clock | `steady_clock`: never goes backwards, for measuring elapsed time |

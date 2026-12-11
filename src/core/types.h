@@ -88,4 +88,4 @@ namespace Nexus::core{
     static_assert(std::is_trivially_copyable_v<Symbol>, "Symbol must be trivially copyable");
 
     // some types can use 16 bits instead but we stick with 32 bits if we know that the compiler might add padding to ensure memory alignment
-}
+};
