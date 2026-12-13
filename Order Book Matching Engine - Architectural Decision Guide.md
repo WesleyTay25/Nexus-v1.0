@@ -537,19 +537,230 @@ struct alignas(64) Level {
 
 ---
 
-## 8. Order book (to come)
-*Fill in as you go through the video. Questions to answer:*
-- What data structure holds the price levels of each side? (`std::map`, a flat sorted array, or an array indexed by price tick?) What's the trade-off in cache behaviour?
-- Where does the `OrderId → Order*` map live, and what kind of hash map is used?
-- How is best bid/ask tracked as levels empty out?
+## 8. Events (`src/matching/events.h`)
 
-## 9. Matching engine (to come)
+### 8.1 Event sourcing
+The engine records everything that happens as a log of events: accepted, rested, rejected, reduced, partially filled, filled, cancelled, trade. That gives three things:
+- **Crash recovery:** the log survives a crash, so state can be rebuilt from it.
+- **Audit:** there's a complete, ordered record of what happened to every order.
+- **Decoupling:** market data, logging and client notifications read events. They never need access to the book itself, and the engine doesn't need to know they exist.
+
+⚠ **Events don't determine the engine's behaviour. They are its results.** The *inputs* (new order, cancel, modify) determine behaviour:
+
+```
+inputs (commands)  →  matching engine  →  events (results)
+"buy 100 @ 10.00"                         OrderAccepted, Trade, OrderFilled
+```
+
+This leaves two ways to recover after a crash:
+
+| Log | Recovery | Needs |
+|---|---|---|
+| inputs | run them through the engine again | a fully deterministic engine (7.2) |
+| events | apply the recorded results to an empty book | events that describe every state change |
+
+### 8.2 A tagged union instead of `std::variant`
+```cpp
+struct Event {
+    EventType type;                                      // the tag: which payload is active
+    union PayLoad { OrderAccepted ...; Trade ...; } payload;
+};
+```
+- A union stores all its members in the **same memory**, so only one is valid at a time. `type` records which one.
+- ⚠ **Trivial copyability isn't the difference.** `std::variant` is also trivially copyable when all its alternatives are, and both versions measured **72 bytes** on this Mac.
+- What the union really gives:
+  - an explicit 1-byte tag with names you chose, readable in a journal or network message,
+  - a layout you control, rather than one that depends on the standard library,
+  - no checked access and no "valueless by exception" state to think about.
+- **The cost is safety.** `std::get` on a variant checks the tag. With a union, reading the wrong member is **undefined behaviour** and nothing warns you. Always check `type` first.
+
+---
+
+## 9. Order book (`src/matching/order_book.h`)
+
+### 9.1 Two sorted maps, one per side
+```cpp
+using BidMap = std::pmr::map<core::Price, Level*, std::greater<core::Price>>;  // highest first
+using AskMap = std::pmr::map<core::Price, Level*, std::less<core::Price>>;     // lowest first
+```
+- The best bid is the **highest** price and the best ask is the **lowest**. With opposite sort orders, `begin()` is the best price on both sides.
+- Walking either map forwards visits prices from best to worst, which is price priority (5.1).
+
+### 9.2 Tree or hash table?
+
+| | `std::map` / `std::multimap` | `std::unordered_map` |
+|---|---|---|
+| Implementation | red-black tree | hash table |
+| Lookup | O(log n) | O(1) **on average** |
+| Sorted? | yes | no |
+| Used for | price levels, stop orders | `OrderId → OrderRecord` |
+
+- Price levels need **order** (what's the next best price?), so they use a tree.
+- Order IDs only need **lookup** (where is order 123?), so they use a hash table.
+- ⚠ The hash table's O(1) is an **average**. If many keys land in the same bucket, the worst case is O(n).
+- **The trade-off:** both are node-based, so each step follows a pointer that may miss the cache. Flat arrays are the usual faster alternative, at the cost of more complex code.
+
+### 9.3 A multimap for stop orders
+- Stop orders are keyed by **trigger price**, and many orders can share one. `std::map` allows one value per key; `std::multimap` allows many.
+- Entries with equal keys stay in **insertion order**, so time priority among stops at the same trigger price comes for free.
+
+### 9.4 Cached best bid and best ask
+```cpp
+Level* best_bid_{nullptr};
+Level* best_ask_{nullptr};
+```
+- Nearly every operation asks for the best price: can this order match, would this post-only order cross, is the book empty?
+- Caching the pointers answers that **without touching the tree**.
+- **The cost:** they're duplicate state. Every change that adds or empties a best level must update them, or the engine matches against the wrong price.
+
+### 9.5 `OrderRecord` remembers more than a pointer
+```cpp
+struct OrderRecord { Order* order; core::OrderStatus last_status; };
+```
+- Once an order finishes, its pool slot is reused, so the `Order` can't be asked what happened to it. `last_status` can outlive it.
+- That lets the book:
+  - detect a **reused order ID**, even after the original order is gone,
+  - tell "this order never existed" (`ORDER_NOT_FOUND`) from "it already finished" (`ORDER_NOT_ACTIVE`).
+- **The cost:** records for finished orders stay in the map and use up its capacity (9.8).
+
+### 9.6 `PriceLevelView`: a read-only snapshot
+- It holds just a price and a quantity, copied by value.
+- Outside code can display the book without receiving a `Level*`, which would let it modify the engine's data or keep a pointer that later becomes invalid.
+
+---
+
+## 10. Order book memory
+
+### 10.1 PMR: choosing where containers allocate
+- `std::map` and `std::unordered_map` allocate a node per element, normally from the global heap. That breaks the no-allocation rule (3.1).
+- **PMR** (polymorphic memory resources, `std::pmr`) lets a container take its memory from a **resource you supply**. The container code stays the same.
+- `OwnedMonotonicBuffer` allocates one large block at startup and hands it out piece by piece. The maps do **not** touch the global heap.
+- **The cost:** each allocation goes through a virtual call (5.4), though it's far cheaper than an unpredictable `malloc`.
+
+### 10.2 Fail instead of falling back to the heap
+```cpp
+resource_(storage_.get(), bytes, std::pmr::null_memory_resource())
+```
+- The last argument is the **upstream**: where to get more memory when the buffer runs out. The default is the global heap.
+- `null_memory_resource()` always fails, so exhaustion is loud instead of becoming hidden heap allocations and latency spikes.
+- It fails by throwing `std::bad_alloc`. With `-fno-exceptions` (1.5) nothing in Nexus can catch it, so expect the program to **terminate**.
+
+### 10.3 ⚠ A monotonic buffer never reuses freed memory
+This is the biggest trade-off in the order book.
+- Allocation just moves a pointer forward, which is about as fast as allocation gets.
+- Deallocation does **nothing**. Erasing a map node doesn't give its space back.
+- So capacity limits the **total number of inserts over the book's lifetime**, not the number of live entries. A book that never holds more than 100 orders still runs out eventually if it keeps inserting and erasing.
+
+| | Memory pool (3.5) | Monotonic buffer |
+|---|---|---|
+| Allocate | pop the free list | move a pointer |
+| Free | slot is reused | nothing happens |
+| Limited by | objects alive **at once** | **total** allocations ever made |
+
+Ways to live with it: size for a full trading session and rebuild the book between sessions, keep empty entries and reuse them instead of erasing, or use a resource that recycles memory (`std::pmr::unsynchronized_pool_resource`).
+
+### 10.4 Sizing the buffers
+The code budgets **128 bytes per node**. Measured on this Mac:
+
+| Container | Actual node | Contents |
+|---|---|---|
+| `map<Price, Level*>` | 48 bytes | 3 pointers (parent, left, right), colour, key, value |
+| `unordered_map<OrderId, OrderRecord>` | 40 bytes | 1 pointer (next), cached hash, key, value |
+
+- ⚠ Only tree nodes have three pointers. Hash nodes have one.
+- The hash table also needs a separate **bucket array**, which is why `ORDER_INDEX_BYTES` adds 16 bytes per order.
+- Node sizes differ between standard libraries, so the generous margin is deliberate.
+
+### 10.5 `reserve()` prevents a rehash
+```cpp
+orders_.reserve(OrderCapacity);
+```
+- When a hash table gets too full, it allocates a bigger bucket array and relinks every element. With a million orders, that's a huge latency spike at a random moment.
+- `reserve()` allocates the full bucket array at startup (8 MB for a million orders).
+- With a monotonic buffer it matters twice: every rehash would also waste the old array for good (10.3).
+- ⚠ It doesn't remove all allocation. Each insert still allocates a **node**, but from the preallocated buffer.
+
+### 10.6 Member order is part of the design
+```cpp
+OwnedMonotonicBuffer bid_index_buffer_;  // declared first
+BidMap bids_;                            // declared after
+```
+- C++ constructs members in **declaration order** and destroys them in **reverse**.
+- The maps use the buffers, so the buffers must be built first and destroyed last. Swapping the declarations would leave the maps using memory that isn't there.
+- The same applies inside `OwnedMonotonicBuffer`: `storage_` comes before `resource_`, which points into it.
+
+### 10.7 Non-copyable and non-movable
+- Each map holds a pointer to a buffer **inside the same `OrderBook`**. If the book moved, those pointers would still refer to the old location.
+- Same idea as the memory pool (3.7), and deleting the operations turns the mistake into a compile error.
+
+### 10.8 The total cost: about 310 MB per book
+
+| Part | Default capacity | Memory |
+|---|---|---|
+| Order index | 1,000,000 | 144 MB |
+| Order pool | 1,000,000 × 128 bytes | 128 MB |
+| Event storage | 262,144 × 72 bytes | 19 MB |
+| Stop indexes | 2 × 65,536 | 17 MB |
+| Level indexes | 2 × 10,000 | 2.6 MB |
+
+- Each `OrderBook` handles **one symbol**, so ten symbols at these defaults need about 3.1 GB.
+- The capacities are template parameters, so a quiet symbol can use a smaller book.
+
+---
+
+## 11. Adding an order (`add_order()`)
+
+### 11.1 Events are returned as a `std::span`
+```cpp
+std::span<const Event> add_order(...);
+```
+- One call can produce several events (accepted, some trades, filled). They're written to an array allocated at startup.
+- `reset_events()` sets the count back to 0 at the start of every call, so the caller sees only **this call's** events. Nothing is freed or cleared, so it costs one write.
+- `std::span` is a pointer plus a length: returning it **copies no events and allocates nothing**.
+- ⚠ It's **non-owning**, like `std::string_view` (2.5). The next `add_order()` overwrites the same array, so read or copy the events before calling again.
+
+### 11.2 Constructing the order in the pool
+```cpp
+order = std::construct_at(order, Order{ .id = order_id, .side = side, ... });
+```
+- `allocate()` returns raw memory. `std::construct_at` starts the lifetime of a real `Order` there (3.11) without allocating.
+- **Designated initialisers** (`.id = ...`, C++20) name each field, so two quantities can't be swapped by accident. They must follow the struct's declaration order, so reordering `Order` (5.5) means updating this code too.
+
+### 11.3 The timestamp is passed in
+- `add_order()` never reads a clock. The caller supplies the time.
+- The result therefore depends only on the inputs, so a replay with the same timestamps gives the same output (7.2). It also makes testing easy.
+
+### 11.4 One shared path for every incoming order
+- An order can start matching in three ways: it's **new**, it's a **stop that just triggered**, or it was **modified**.
+- All three go through `execute_inbound_order()`, so the matching rules exist **once**. With three copies, a fix to one could easily miss the others.
+
+### 11.5 Overflow-safe liquidity sum
+```cpp
+std::uint64_t available = 0;   // the sum is 64-bit, although Quantity is 32-bit
+return static_cast<core::Quantity>(std::min<std::uint64_t>(available, max_quantity));
+```
+- Each level's quantity fits in 32 bits, but the **sum of many levels** may not. Unsigned overflow wraps silently, so a very deep book could look almost empty.
+- Adding in 64 bits and then **clamping** to the 32-bit maximum avoids that. Clamping is safe here because no single order can ask for more than that maximum.
+
+### 11.6 Running out of event space aborts
+```cpp
+if (event_count_ >= EventCapacity) [[unlikely]] { std::abort(); }
+```
+- The alternative is dropping events. A dropped `Trade` means the book changed but nobody was told, so client positions and the audit log would be wrong.
+- **Stopping loudly beats continuing with corrupt records**, especially since a crashed engine can be recovered from its log (8.1).
+- Compare pool exhaustion (3.10), which only rejects one order: nothing has changed at that point, so it's safe to carry on.
+
+---
+
+## 12. Matching engine (to come)
 *Questions to answer:*
 - How does an incoming order walk the opposite side under price-time priority (5.1)?
 - How does each `OrderType` (market, IOC, FOK, post-only, iceberg, stop) behave on match?
-- What events are emitted (ack, fill, cancel, reject), and how do sequence numbers and the logical clock (7.1) make it deterministic and replayable?
+- When a level empties, is its map entry erased or kept for reuse (10.3)?
+- How are the cached best prices updated (9.4)?
+- How are triggered stops found and fed back through `execute_inbound_order()`?
 
-## 10. Benchmarking and verification (to come)
+## 13. Benchmarking and verification (to come)
 - Google Benchmark through FetchContent (1.3).
 - Measure **percentiles** (p50, p99, p99.9), not just the mean.
 - Always benchmark a **Release** build (1.7).
@@ -577,3 +788,9 @@ struct alignas(64) Level {
 | intrusive list | the links live inside the element itself, so no separate node allocations |
 | logical clock | a counter giving a deterministic order of events |
 | monotonic clock | `steady_clock`: never goes backwards, for measuring elapsed time |
+| event sourcing | keeping a log of everything that happened, so state can be rebuilt and audited |
+| tagged union | a union plus a field saying which member is active; reading the wrong one is undefined behaviour |
+| PMR | `std::pmr`: lets standard containers allocate from a memory resource you supply |
+| monotonic buffer | allocates by moving a pointer; freed memory is never reused |
+| rehash | a hash table growing its bucket array and relinking every element; avoided with `reserve()` |
+| `std::span` | non-owning view of an array (pointer + length); valid only while the array's contents are |
