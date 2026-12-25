@@ -23,7 +23,7 @@ namespace Nexus::matching{
     enum class ReasonCode: std::uint16_t {
         NONE,
         ZERO_QUANTITY,
-        NONPOSTIVE_PRICE,
+        NONPOSITIVE_PRICE,
         BOOK_EMPTY,
         DUPLICATE_ORDER_ID,
         ORDER_NOT_FOUND,
@@ -32,7 +32,7 @@ namespace Nexus::matching{
         POST_ONLY_WOULD_CROSS,
         INVALID_MODIFICATION,
         INVALID_ICEBERG_DISPLAY,
-        ORDER_POOL_EXHAUSATION,
+        ORDER_POOL_EXHAUSTED,
     };
 
     enum class EventType: std::uint8_t {

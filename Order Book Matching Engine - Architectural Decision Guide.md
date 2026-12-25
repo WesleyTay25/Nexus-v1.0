@@ -752,15 +752,171 @@ if (event_count_ >= EventCapacity) [[unlikely]] { std::abort(); }
 
 ---
 
-## 12. Matching engine (to come)
-*Questions to answer:*
-- How does an incoming order walk the opposite side under price-time priority (5.1)?
-- How does each `OrderType` (market, IOC, FOK, post-only, iceberg, stop) behave on match?
-- When a level empties, is its map entry erased or kept for reuse (10.3)?
-- How are the cached best prices updated (9.4)?
-- How are triggered stops found and fed back through `execute_inbound_order()`?
+## 12. Matching logic (`order_book.h`: add, cancel, modify)
 
-## 13. Benchmarking and verification (to come)
+### 12.1 One lifecycle for every incoming order
+Every order that can trade goes through `execute_inbound_order()`: a new order, a triggered stop, or the replacement created by a modify (11.4). The steps are always the same:
+
+```
+accept ──→ stop order? ──yes──→ park it in the stop map, done
+             │ no
+             ▼
+           match against the opposite side
+             │
+             ▼
+    fully filled? ──yes──→ retire as FILLED
+             │ no
+             ▼
+    allowed to rest? ──yes──→ add to its price level (OrderRested)
+             │ no
+             ▼
+    cancel the remainder (OrderCancelled)
+```
+
+- **Which orders may rest** is decided by `allows_resting()`:
+
+| Rests on the book | Never rests: leftover quantity is cancelled |
+|---|---|
+| `LIMIT`, `GTC`, `ICEBERG`, `POST_ONLY`, `STOP_LIMIT` (after triggering, as a limit) | `MARKET`, `IOC`, `FOK` |
+
+- `MARKET` and `IOC` take whatever they can get **immediately**. Leaving the rest on the book would turn them into a different order type.
+- `FOK` was already checked for enough liquidity before matching (validation), so in practice it either fills completely or was rejected.
+- The `emit_accept_event` flag keeps a triggered stop from being "accepted" twice. It was already accepted when it was parked.
+
+### 12.2 Matching walks the book from the best price inwards
+```
+match()                     → is the best opposite price even reachable?
+ └ match_against_levels()   → walk levels best → worst, stop at the first unmarketable price
+    └ match_fifo_at_level() → take orders from the level's head (oldest first)
+       └ execute_trade_slice() → trade min(aggressor qty, passive visible qty)
+```
+- **Price priority** comes from the map's sort order (9.1): the walk starts at `begin()`, the best price.
+- **Time priority** comes from the level's FIFO list (6.1): within a price, the head trades first.
+- The walk stops as soon as `is_marketable()` says no: a buy only trades at asks **at or below** its limit, a sell only at bids **at or above** its limit. A `MARKET` order is marketable at any price.
+- Empty levels have a `nullptr` value in the map and are skipped (12.5).
+
+### 12.3 The resting order sets the trade price
+```cpp
+const core::Price trade_price = passive.price;
+```
+- A trade always happens at the **passive** (resting) order's price, never the aggressor's limit.
+- Example: asks rest at $10.00 and a buy limit at $10.05 arrives. It trades at **$10.00**. The buyer was willing to pay more but gets the better price (**price improvement**).
+- This is the standard exchange rule: the resting order published its price first, so that's the price on offer.
+
+### 12.4 Icebergs lose time priority when they refresh
+When an iceberg's visible slice is used up but hidden quantity remains, `replenish_iceberg()`:
+1. removes the order from its level,
+2. moves up to `peak_quantity` from hidden into visible,
+3. gives it a **new timestamp** and adds it back at the **tail** of the level,
+4. emits `OrderRested` for the new slice.
+
+Why the back of the queue: each refresh behaves like a brand-new order of that size. If icebergs kept their place, a huge hidden order would sit permanently at the front of the queue, and other traders who showed their full size would never get filled first. Hiding size is allowed, but it **costs priority**.
+
+### 12.5 Empty price levels stay in the map
+When the last order leaves a level, `deactivate_level()`:
+- returns the `Level` object to the **level pool** (3.5),
+- sets the map entry for that price to `nullptr`, but **keeps the key**.
+
+When an order arrives at that price again, `find_or_create_level_impl()` finds the key, allocates a fresh `Level` from the pool and stores it in the existing entry.
+
+Why keep the key:
+- The maps allocate their nodes from a **monotonic buffer**, which never reuses freed memory (10.3). Erasing and re-inserting a price thousands of times a day would use up the buffer. Reusing the entry costs no buffer memory at all.
+- Iterators stay valid: setting a value to `nullptr` doesn't change the tree, while erasing during a walk would.
+
+The trade-off:
+- Every walk has to **skip** the `nullptr` entries (`if (level == nullptr) continue;`).
+- The map keeps one node for every **distinct price ever used** in the session, so a volatile day leaves more empty entries to skip.
+
+### 12.6 Keeping the best price current
+- **On insert:** `insert_order()` compares the new level with the cached best and replaces it if it's better. That's O(1).
+- **When a level empties:** `retire_order()` notes whether the emptied level **was** the best. Only then does `refresh_best_level()` scan the map for the first non-empty entry.
+- **During matching:** passive orders are retired with `refresh_best = false`, and the best level is refreshed once the level has been processed. That avoids rescanning after every single fill.
+
+### 12.7 Stop orders: parked until the price reaches them
+- A stop order doesn't rest at a price level, because it isn't live yet. `park_stop_order()` stores it in `stop_buys_` or `stop_sells_`, keyed by trigger price (9.3).
+- After trades happen, `trigger_stop_orders()` compares every parked stop with `last_trade_price_`:
+
+| Stop side | Triggers when | How it's found |
+|---|---|---|
+| Buy stop | last price has **risen** to the trigger or above | from `begin()` (lowest trigger) while trigger ≤ last price |
+| Sell stop | last price has **fallen** to the trigger or below | `lower_bound(last price)`: every trigger ≥ last price |
+
+- On triggering, `activate_stop_order()` converts it: `STOP` becomes `MARKET`, `STOP_LIMIT` becomes `LIMIT`. Then it goes through the normal lifecycle (12.1).
+- **Cascades:** a triggered stop can trade, which changes the last price, which can trigger more stops. The `do { ... } while (triggered_any)` loop repeats until a pass triggers nothing. This is how real markets get stop-loss cascades, where a falling price sets off a chain of sell stops.
+- Stops can't be modified (`INVALID_MODIFICATION`). That keeps the stop maps simple: an entry never has to move to another trigger price.
+
+### 12.8 Cancel
+```
+find_active_order(id) ──not found──→ reject: ORDER_NOT_FOUND or ORDER_NOT_ACTIVE (9.5)
+        │
+        ▼
+emit OrderCancelled ──→ retire_order(CANCELLED)
+```
+`retire_order()` is the single exit path for every order, whether filled or cancelled:
+1. remove it from its price level, or from the stop map if it was a parked stop,
+2. deactivate the level if it's now empty (12.5),
+3. record the final status in `orders_` with a `nullptr` order pointer, so the ID stays known (9.5),
+4. return the slot to the order pool,
+5. refresh the best price if the best level just disappeared (12.6).
+
+A single exit path means every terminal state cleans up the same way, so there's no forgotten pointer or leaked slot.
+
+### 12.9 Modify: reduce in place, otherwise cancel and replace
+
+| Change | What happens | Keeps time priority? |
+|---|---|---|
+| Same price, **smaller** quantity | `reduce_order_quantity()` edits the order in place | **yes** |
+| Same price, same quantity | nothing | yes |
+| **Different price**, or **larger** quantity | cancel the old order, create a new one with the same ID and send it through the lifecycle | **no**, back of the queue |
+
+Why only reductions keep their place:
+- **Reducing** only gives up a claim on liquidity. Nobody else in the queue is worse off.
+- **Increasing** size while keeping your place would let you reserve the front of the queue with a small order, then make it huge once you see demand. That's unfair to everyone who queued behind you, so more size means queuing again.
+- A **new price** means a different level entirely, so the order must join that level's queue at the back.
+
+Details:
+- A replacement can **trade immediately** if its new price crosses the spread. It runs through matching like any new order.
+- For an iceberg, a reduction comes out of the **hidden** quantity first, so the visible slice (and its place) is preserved as long as possible.
+- `OrderReduced` is only emitted when the **visible** quantity changes. A reduction that only touches hidden size isn't visible to the market, so nothing is published.
+
+---
+
+## 13. Symbol routing (`src/matching/matching_engine.h`)
+
+### 13.1 One request type for every action
+```cpp
+enum class RequestAction : std::uint8_t { ADD, CANCEL, MODIFY };
+struct InboundOrder { RequestAction action; core::Symbol symbol; core::OrderId order_id; ... };
+```
+- Add, cancel and modify all arrive as the same fixed-size, trivially copyable struct. Fields an action doesn't need are left at 0.
+- That's what lets requests travel through an **SPSC queue** (4.1) from the network thread to the engine thread by plain copying.
+- `process_order()` uses a `switch` on `action` to call the right `OrderBook` method. That's one predictable branch and no virtual dispatch (5.4).
+
+### 13.2 One order book per symbol
+```cpp
+std::map<core::Symbol, std::unique_ptr<Book>, core::SymbolLess> books_;
+```
+- Each symbol has its own completely independent book, with its own maps, pools and event storage. Orders for AAPL can never interact with orders for MSFT.
+- **`std::unique_ptr<Book>`, not `Book` by value:**
+  - a book is huge (about 310 MB at default capacities, 10.8), and each one gets its own heap allocation,
+  - `OrderBook` is deliberately non-movable (10.7), and a pointer means the map never needs to move it,
+  - the book's address never changes, so pointers into it stay valid.
+- **`std::map` with `SymbolLess`** rather than a hash map: an exchange has relatively few symbols, so O(log S) lookup is cheap. Iteration order is always the same (alphabetical), which keeps anything that walks all books deterministic (7.2).
+
+### 13.3 Create books at startup, not on the hot path
+```cpp
+void prepare_symbol(std::span<const core::Symbol> symbols);
+```
+- Creating a book allocates and zero-fills hundreds of megabytes. That's far too slow to happen while orders are waiting.
+- `prepare_symbol()` creates a book for every listed symbol **before trading starts**, so the first order for a symbol finds its book ready. (The comment in `book_for()` makes the same point: books are created outside the hot path, so dynamic allocation is acceptable there.)
+- `book_for()` still creates a book **lazily** for a symbol it hasn't seen. That's convenient for tests, but it means an order with an unknown symbol triggers that huge allocation on the hot path. Real exchanges usually **reject** unknown symbols instead, so only the configured list ever gets books.
+
+### 13.4 Read-only access
+- `find_book()` is `const` and returns a pointer, or `nullptr` for an unknown symbol. Code that only *looks* at a book (market data, tests) can't modify it and can't accidentally create one.
+
+---
+
+## 14. Benchmarking and verification (to come)
 - Google Benchmark through FetchContent (1.3).
 - Measure **percentiles** (p50, p99, p99.9), not just the mean.
 - Always benchmark a **Release** build (1.7).
@@ -794,3 +950,7 @@ if (event_count_ >= EventCapacity) [[unlikely]] { std::abort(); }
 | monotonic buffer | allocates by moving a pointer; freed memory is never reused |
 | rehash | a hash table growing its bucket array and relinking every element; avoided with `reserve()` |
 | `std::span` | non-owning view of an array (pointer + length); valid only while the array's contents are |
+| price improvement | the aggressor trades at the resting order's better price, not its own limit |
+| aggressor / passive | the incoming order that trades / the resting order it trades against |
+| stop cascade | triggered stops trade, move the price and trigger more stops |
+| cancel/replace | modify by cancelling and re-entering the order; it loses its place in the queue |
