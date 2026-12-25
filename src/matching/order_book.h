@@ -250,6 +250,9 @@ namespace Nexus::matching{
 
         private:
         void reset_events() noexcept { event_count_ = 0;}
+
+        // numbers events within this book only, so books never share a counter (no locks or atomics once symbols run on different threads)
+        [[nodiscard]] core::SequenceNumber next_sequence() noexcept { return ++sequence_; }
         
         [[nodiscard]] std::span<const Event> events() const {
             return std::span<const Event>(event_storage_.get(), event_count_);
@@ -831,7 +834,7 @@ namespace Nexus::matching{
         
         void emit_rejected(core::TimeStamp timestamp, core::OrderId order_id, ReasonCode reason) {
             push_event(Event::make(OrderRejected{
-                .sequence_number = next_sequence(), // TODO when sequencer is done
+                .sequence_number = next_sequence(),
                 .timestamp = timestamp,
                 .order_id = order_id,
                 .reason_code = reason,
@@ -870,6 +873,7 @@ namespace Nexus::matching{
         std::unique_ptr<Event[]> event_storage_;
         std::size_t event_count_{0};
 
+        core::SequenceNumber sequence_{0}; // last number handed out, so the first event is 1 and 0 means no events yet
         core::MatchId next_match_id_{1};
         core::Price last_trade_price_{0};
     };

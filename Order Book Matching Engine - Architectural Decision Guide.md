@@ -103,7 +103,7 @@ inline constexpr Price PRICE_SCALE = 10'000;   // 4 decimal places
 | `Price` | `int64_t` | fixed-point, signed |
 | `Quantity` | `uint32_t` | 4 billion shares per order is plenty |
 | `OrderId`, `MatchId` | `uint64_t` | never wraps in practice |
-| `SequenceNumber` | `uint64_t` | a global order for every state-changing event, needed for replay and determinism |
+| `SequenceNumber` | `uint64_t` | the order of events **within one book**, needed for replay and determinism. Each book has its own counter, so two symbols can both have an event #1 |
 | `TimeStamp` | `uint64_t` | nanoseconds since epoch |
 | `ParticipantId` | `uint32_t` | a number, never a username string |
 
