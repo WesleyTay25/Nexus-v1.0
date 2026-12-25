@@ -830,7 +830,7 @@ The trade-off:
 ### 12.6 Keeping the best price current
 - **On insert:** `insert_order()` compares the new level with the cached best and replaces it if it's better. That's O(1).
 - **When a level empties:** `retire_order()` notes whether the emptied level **was** the best. Only then does `refresh_best_level()` scan the map for the first non-empty entry.
-- **During matching:** passive orders are retired with `refresh_best = false`, and the best level is refreshed once the level has been processed. That avoids rescanning after every single fill.
+- **During matching:** passive orders are retired with `refresh_best = false`, and the best level is refreshed **once, after the whole sweep** (`match_against_levels()`). Refreshing after every fill, or even after every level, would rescan the map from the top each time. Every level the sweep emptied is still in the map as a `nullptr` entry (12.5), so a sweep through n levels would cost O(n²). One refresh at the end costs O(n).
 
 ### 12.7 Stop orders: parked until the price reaches them
 - A stop order doesn't rest at a price level, because it isn't live yet. `park_stop_order()` stores it in `stop_buys_` or `stop_sells_`, keyed by trigger price (9.3).
@@ -841,6 +841,9 @@ The trade-off:
 | Buy stop | last price has **risen** to the trigger or above | from `begin()` (lowest trigger) while trigger ≤ last price |
 | Sell stop | last price has **fallen** to the trigger or below | `lower_bound(last price)`: every trigger ≥ last price |
 
+- **When:** stops are checked **once, after the incoming order has finished its whole sweep**, never in the middle of it. The order that caused the trades keeps its priority:
+  - Example: 5 shares rest at 100 and 5 at 101, and a buy stop waits at 100. Someone buys 10 at a limit of 101. They must get **all 10**. If stops were checked after each level, the stop would trigger once the 100 level traded and take the 5 at 101 first, leaving the original buyer with only 5.
+  - The incoming order was already being matched when the stop's trigger price was reached. Letting the stop cut in would reward an order that arrived later.
 - On triggering, `activate_stop_order()` converts it: `STOP` becomes `MARKET`, `STOP_LIMIT` becomes `LIMIT`. Then it goes through the normal lifecycle (12.1).
 - **Cascades:** a triggered stop can trade, which changes the last price, which can trigger more stops. The `do { ... } while (triggered_any)` loop repeats until a pass triggers nothing. This is how real markets get stop-loss cascades, where a falling price sets off a chain of sell stops.
 - Stops can't be modified (`INVALID_MODIFICATION`). That keeps the stop maps simple: an entry never has to move to another trigger price.

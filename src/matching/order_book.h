@@ -595,10 +595,13 @@ namespace Nexus::matching{
                 if (!is_marketable(aggressor, level->price)) { break;} // if aggressor is unable to trade the best price level, quit loop
 
                 match_fifo_at_level(aggressor, *level, event_timestamp, last_fill_price); // each price level has a FIFO queue, enter the FIFO queue
-                refresh_best_level(resting_side);
-                if (last_fill_price != 0){
-                    trigger_stop_orders(event_timestamp); // check if there is any stop order triggered after a trade occurs
-                }
+            }
+
+            // runs once, after the whole sweep: the aggressor finishes taking every level it can reach before any stop it triggered gets to trade
+            // doing this per level lets triggered stops jump ahead of the aggressor, and rescans the map after every level (very slow on big sweeps)
+            refresh_best_level(resting_side);
+            if (last_fill_price != 0){
+                trigger_stop_orders(event_timestamp); // check if there is any stop order triggered after a trade occurs
             }
         }
         

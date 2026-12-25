@@ -198,18 +198,18 @@ flowchart TD
         PDONE -- "yes" --> PRETIRE["retire_order(passive, FILLED)"]
         PDONE -- "no" --> FIFO
         PRETIRE --> FIFO
-        FIFO -- "no" --> REFRESH["refresh_best_level()"]
-        REFRESH --> STOPCHK{"a trade happened?"}
-        STOPCHK -- "yes" --> TRIGGER["trigger_stop_orders()<br/>STOP → MARKET<br/>STOP_LIMIT → LIMIT"]
-        STOPCHK -- "no" --> MORE
-        TRIGGER --> MORE{"aggressor has qty and<br/>next level marketable?"}
+        FIFO -- "no" --> MORE{"aggressor has qty and<br/>next level marketable?"}
         MORE -- "yes" --> LEVEL
+        MORE -- "no: sweep finished" --> REFRESH["refresh_best_level()<br/>once, after the sweep"]
+        REFRESH --> STOPCHK{"a trade happened?"}
+        STOPCHK -- "yes" --> TRIGGER["trigger_stop_orders()<br/>once, after the sweep<br/>STOP → MARKET<br/>STOP_LIMIT → LIMIT"]
     end
 
     TRIGGER -. "each triggered stop<br/>re-enters this lifecycle" .-> IN
 
     MATCH -- "no" --> FILLED
-    MORE -- "no" --> FILLED
+    STOPCHK -- "no" --> FILLED
+    TRIGGER --> FILLED
     FILLED{"aggressor<br/>fully filled?"}
     FILLED -- "yes" --> RFILL["emit aggressor fill<br/>retire_order(FILLED)"]
     FILLED -- "no" --> RESTOK{"allows_resting()?<br/>LIMIT, GTC, ICEBERG,<br/>POST_ONLY, STOP_LIMIT"}
@@ -228,4 +228,4 @@ flowchart TD
 - Every path in 3a ends at the same place: `return events()`. The caller gets every event this request produced, in order (guide 11.1).
 - **Rejections never change the book.** Every reject branch exits before anything is allocated or inserted.
 - **Three entry points, one lifecycle:** a new order, a modify's replacement and a triggered stop all enter 3b (guide 12.1). The dotted arrow is the **stop cascade** (guide 12.7): a triggered stop goes through the same lifecycle and can trade, which can trigger more stops.
-- In the current code, `refresh_best_level()` and `trigger_stop_orders()` run **after each price level** inside the matching loop, which is what 3b shows. In the reference implementation they run **once, after the whole walk**: the incoming order finishes its sweep before any stop it triggered gets to trade.
+- `refresh_best_level()` and `trigger_stop_orders()` run **once, after the whole sweep**, not after each level (guide 12.6, 12.7). The incoming order takes every level it can reach before any stop it triggered gets to trade, and the map of levels is rescanned once instead of once per level.
