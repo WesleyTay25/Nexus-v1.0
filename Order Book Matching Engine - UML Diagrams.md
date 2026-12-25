@@ -134,8 +134,9 @@ What happens from the moment the engine takes an `InboundOrder` until it returns
 
 ```mermaid
 flowchart TD
-    START(("start")) --> ROUTE["MatchingEngine::process_order()<br/>book_for(symbol)"]
-    ROUTE --> RESET["reset_events()<br/>event count = 0"]
+    START(("start")) --> ROUTE{"MatchingEngine::process_order()<br/>is there a book for this symbol?"}
+    ROUTE -- "no" --> REJ_SYM["emit OrderRejected<br/>UNKNOWN_SYMBOL"]
+    ROUTE -- "yes" --> RESET["reset_events()<br/>event count = 0"]
     RESET --> ACTION{"action?"}
 
     ACTION -- "ADD" --> VALIDATE{"validate_new_order()<br/>valid?"}
@@ -166,6 +167,7 @@ flowchart TD
     STOPCHK{"trigger_stop_orders()<br/>is a stop ready?"}
     FIRE[["activate_stop_order()<br/>STOP → MARKET<br/>STOP_LIMIT → LIMIT<br/>see diagram 3b"]]
 
+    REJ_SYM --> DONE
     REJ_A --> DONE
     REJ_POOL --> DONE
     REJ_C --> DONE

@@ -33,6 +33,7 @@ namespace Nexus::matching{
         INVALID_MODIFICATION,
         INVALID_ICEBERG_DISPLAY,
         ORDER_POOL_EXHAUSTED,
+        UNKNOWN_SYMBOL,
     };
 
     enum class EventType: std::uint8_t {

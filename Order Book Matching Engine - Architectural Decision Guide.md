@@ -933,8 +933,9 @@ std::map<core::Symbol, std::unique_ptr<Book>, core::SymbolLess> books_;
 void prepare_symbol(std::span<const core::Symbol> symbols);
 ```
 - Creating a book allocates and zero-fills hundreds of megabytes. That's far too slow to happen while orders are waiting.
-- `prepare_symbol()` creates a book for every listed symbol **before trading starts**, so the first order for a symbol finds its book ready. (The comment in `book_for()` makes the same point: books are created outside the hot path, so dynamic allocation is acceptable there.)
-- `book_for()` still creates a book **lazily** for a symbol it hasn't seen. That's convenient for tests, but it means an order with an unknown symbol triggers that huge allocation on the hot path. Real exchanges usually **reject** unknown symbols instead, so only the configured list ever gets books.
+- `prepare_symbol()` creates a book for every listed symbol **before trading starts**, so the first order for a symbol finds its book ready.
+- It's the **only** place a book is created. `process_order()` looks the symbol up, and if there's no book it returns a single `OrderRejected` with `UNKNOWN_SYMBOL`. A typo such as `AAPLL` costs one lookup instead of a 310 MB allocation on the hot path.
+- That event doesn't come from a book, so it has no per-book sequence number and carries **0** (2.2). The engine keeps it in its own small buffer, valid until the next call like any other result (11.1).
 
 ### 13.4 Read-only access
 - `find_book()` is `const` and returns a pointer, or `nullptr` for an unknown symbol. Code that only *looks* at a book (market data, tests) can't modify it and can't accidentally create one.

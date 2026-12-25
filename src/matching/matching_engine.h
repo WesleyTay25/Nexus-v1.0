@@ -44,14 +44,23 @@ namespace Nexus::matching {
         public:
         using Book = OrderBook<OrderCapacity, LevelCapacity, EventCapacity, StopCapacity>; // public so tests can name the type find_book() returns
 
+        // the only place books are created. Call it at startup for every tradable symbol, a book reserves a lot of memory so this must stay off the hot path
         void prepare_symbol(std::span<const core::Symbol> symbols){
             for (const core::Symbol &symbol : symbols){
-                (void)book_for(symbol);
+                auto [book_it, inserted] = books_.try_emplace(symbol, nullptr);
+                if (inserted) { // preparing the same symbol twice keeps the first book
+                    book_it->second = std::make_unique<Book>(symbol);
+                }
             }
         }
 
         std::span<const Event> process_order(const InboundOrder &order){
-            Book &book = book_for(order.symbol);
+            const auto book_it = books_.find(order.symbol);
+            if (book_it == books_.end()) [[unlikely]] {
+                return reject_unknown_symbol(order);
+            }
+
+            Book &book = *book_it->second;
             switch (order.action){
                 case RequestAction::ADD:
                     return book.add_order(order.order_id, order.side, order.price, order.quantity,
@@ -78,14 +87,19 @@ namespace Nexus::matching {
         }
 
         private:
-        Book &book_for(const core::Symbol &symbol) {
-            auto [book_it, inserted] = books_.try_emplace(symbol, nullptr);
-            if (inserted) {
-                book_it->second = std::make_unique<Book>(symbol); // creating of orderbooks can happen outside of hotpath so we can allocate dynamically
-            }
-            return *book_it->second;
+        // sequence numbers belong to a book and there is no book here, so this event carries 0 (books start at 1)
+        std::span<const Event> reject_unknown_symbol(const InboundOrder &order) noexcept {
+            unknown_symbol_event_ = Event::make(OrderRejected{
+                .sequence_number = 0,
+                .timestamp = order.timestamp,
+                .order_id = order.order_id,
+                .reason_code = ReasonCode::UNKNOWN_SYMBOL,
+            });
+            return {&unknown_symbol_event_, 1};
         }
+
         std::map<core::Symbol, std::unique_ptr<Book>, core::SymbolLess> books_; // map symbol to order books lexicographically sorted
+        Event unknown_symbol_event_{}; // storage for the one event that does not come from a book
     };
 
 }
