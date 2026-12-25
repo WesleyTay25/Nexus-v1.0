@@ -894,6 +894,8 @@ Why only reductions keep their place:
 
 Details:
 - A replacement can **trade immediately** if its new price crosses the spread. It runs through matching like any new order.
+- **Except a post-only order.** If its new price would trade, the modify is rejected with `POST_ONLY_WOULD_CROSS`. Post-only is a promise never to take liquidity (and never to pay the taker fee), so it has to hold after a modify too.
+- **Every check runs before the old order is cancelled**, so a rejected modify leaves the original order and its place in the queue untouched. A price of 0 or below is rejected the same way as on a new order.
 - For an iceberg, a reduction comes out of the **hidden** quantity first, so the visible slice (and its place) is preserved as long as possible.
 - `OrderReduced` is only emitted when the **visible** quantity changes. A reduction that only touches hidden size isn't visible to the market, so nothing is published.
 

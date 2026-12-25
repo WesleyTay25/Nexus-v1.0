@@ -196,7 +196,7 @@ namespace Nexus::matching{
             return events();
             }
 
-            if (new_price < 0) {
+            if (new_price <= 0) {
             emit_rejected(timestamp, order_id, ReasonCode::NONPOSITIVE_PRICE);
             return events();
             }
@@ -208,6 +208,12 @@ namespace Nexus::matching{
 
             if (new_price == order->price && new_qty == order->quantity) { // case 2 
             return events();
+            }
+
+            // checked before we cancel anything, so a rejected modify leaves the original order untouched
+            if (order->type == core::OrderType::POST_ONLY && would_cross(order->side, new_price)) {
+                emit_rejected(timestamp, order_id, ReasonCode::POST_ONLY_WOULD_CROSS);
+                return events();
             }
 
             // case 3

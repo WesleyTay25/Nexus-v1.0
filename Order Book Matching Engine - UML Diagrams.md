@@ -151,7 +151,7 @@ flowchart TD
 
     ACTION -- "MODIFY" --> FIND_M{"find_active_order()<br/>found?"}
     FIND_M -- "no" --> REJ_C
-    FIND_M -- "yes" --> CHECK_M{"stop order, quantity 0<br/>or negative price?"}
+    FIND_M -- "yes" --> CHECK_M{"stop order, quantity 0,<br/>price ≤ 0, or post-only<br/>that would now trade?"}
     CHECK_M -- "yes" --> REJ_M["emit OrderRejected"]
     CHECK_M -- "no" --> KIND{"what changed?"}
     KIND -- "same price,<br/>smaller quantity" --> REDUCE["reduce_order_quantity()<br/>keeps time priority<br/>emit OrderReduced if visible qty changed"]
