@@ -1,14 +1,16 @@
-// Turns events into readable text, for the demo and test failures. Allocates strings, so never use it on the hot path
+// Two ways to look at an event outside the engine: readable text, and a hash for comparing runs
 
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 #include "matching/events.h"
 
 namespace Nexus::matching{
 
-    // one line per event. The payload is a union, so only read the member that matches event.type
+    // One line per event, for the demo and test failures. Allocates strings, so never use it on the hot path
+    // The payload is a union, so only read the member that matches event.type
     inline std::string to_string(const Event &event) {
         const auto &payload = event.payload;
         const auto text = [](auto value) { return std::to_string(value); };
@@ -51,5 +53,72 @@ namespace Nexus::matching{
             }
         }
         return "unknown event";
+    }
+
+    // Folds an event into a running hash, so two runs can be compared by one number
+    // Timestamps are left out on purpose: the same orders must give the same digest however long they took
+    // The symbol is left out too, engine_test checks that separately
+    inline std::uint64_t digest(std::uint64_t hash, const Event &event) noexcept {
+        const auto mix = [&hash](auto value) {
+            hash = (hash ^ static_cast<std::uint64_t>(value)) * 0x9E3779B97F4A7C15ULL;
+            hash ^= hash >> 32U;
+        };
+        const auto &payload = event.payload;
+
+        mix(event.type);
+        switch (event.type) {
+            case EventType::ORDER_ACCEPTED:
+                mix(payload.order_accepted.sequence_number);
+                mix(payload.order_accepted.order_id);
+                mix(payload.order_accepted.price);
+                mix(payload.order_accepted.quantity);
+                mix(payload.order_accepted.side);
+                mix(payload.order_accepted.order_type);
+                break;
+            case EventType::ORDER_RESTED:
+                mix(payload.order_rested.sequence_number);
+                mix(payload.order_rested.order_id);
+                mix(payload.order_rested.price);
+                mix(payload.order_rested.quantity);
+                mix(payload.order_rested.side);
+                break;
+            case EventType::ORDER_REJECTED:
+                mix(payload.order_rejected.sequence_number);
+                mix(payload.order_rejected.order_id);
+                mix(payload.order_rejected.reason_code);
+                break;
+            case EventType::ORDER_REDUCED:
+                mix(payload.order_reduced.sequence_number);
+                mix(payload.order_reduced.order_id);
+                mix(payload.order_reduced.new_quantity);
+                break;
+            case EventType::ORDER_PARTIALLY_FILLED:
+                mix(payload.order_partially_filled.sequence_number);
+                mix(payload.order_partially_filled.order_id);
+                mix(payload.order_partially_filled.filled_quantity);
+                mix(payload.order_partially_filled.remaining_quantity);
+                mix(payload.order_partially_filled.price);
+                break;
+            case EventType::ORDER_FILLED:
+                mix(payload.order_filled.sequence_number);
+                mix(payload.order_filled.order_id);
+                mix(payload.order_filled.filled_quantity);
+                mix(payload.order_filled.price);
+                break;
+            case EventType::ORDER_CANCELLED:
+                mix(payload.order_cancelled.sequence_number);
+                mix(payload.order_cancelled.order_id);
+                mix(payload.order_cancelled.cancelled_quantity);
+                break;
+            case EventType::TRADE:
+                mix(payload.trade.sequence_number);
+                mix(payload.trade.match_id);
+                mix(payload.trade.buy_order_id);
+                mix(payload.trade.sell_order_id);
+                mix(payload.trade.price);
+                mix(payload.trade.quantity);
+                break;
+        }
+        return hash;
     }
 }

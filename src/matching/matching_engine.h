@@ -41,9 +41,9 @@ namespace Nexus::matching {
     std::size_t EventCapacity = 262'144, std::size_t StopCapacity = 65'536>
 
     class MatchingEngine{
-        using Book = OrderBook<OrderCapacity, LevelCapacity, EventCapacity, StopCapacity>;
-
         public:
+        using Book = OrderBook<OrderCapacity, LevelCapacity, EventCapacity, StopCapacity>; // public so tests can name the type find_book() returns
+
         void prepare_symbol(std::span<const core::Symbol> symbols){
             for (const core::Symbol &symbol : symbols){
                 (void)book_for(symbol);

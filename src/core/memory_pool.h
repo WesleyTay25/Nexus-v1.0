@@ -64,6 +64,8 @@ namespace Nexus::core{
             return;
         };
 
+        [[nodiscard]] std::size_t in_use() const noexcept { return allocated_count; }
+
         private:
         void initialise_free_list() noexcept {
             free_list_head_ = nullptr;

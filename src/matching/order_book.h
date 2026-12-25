@@ -246,6 +246,28 @@ namespace Nexus::matching{
             return events();
         }
 
+        // ------------------ READ-ONLY VIEWS (tests, benchmarks, market data) ------------------------------
+
+        // these two point into the level pool, so don't keep them past the next order
+        [[nodiscard]] const Level *best_bid() const noexcept { return best_bid_; }
+        [[nodiscard]] const Level *best_ask() const noexcept { return best_ask_; }
+        [[nodiscard]] std::size_t live_orders() const noexcept { return order_pool_.in_use(); }
+        [[nodiscard]] std::size_t live_levels() const noexcept { return level_pool_.in_use(); }
+
+        // fills out with visible depth, best price first, and returns how many levels were written
+        std::size_t copy_levels(core::Side side, std::span<PriceLevelView> out) const noexcept {
+            const auto copy = [&out](const auto &levels) {
+                std::size_t count = 0;
+                for (const auto &[price, level] : levels) {
+                    if (count == out.size()) { break; }
+                    if (level == nullptr) { continue; }
+                    out[count++] = {.price = price, .quantity = level->total_quantity};
+                }
+                return count;
+            };
+            return side == core::Side::BUY ? copy(bids_) : copy(asks_);
+        }
+
         // ------------------ INTERNAL METHODS ------------------------------
 
         private:
