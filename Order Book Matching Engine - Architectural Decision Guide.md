@@ -77,10 +77,11 @@ With exceptions off, a failed allocation at startup (`std::make_unique`) **abort
 
 ### 1.7 ➕ Always build Release for performance work
 ```bash
-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -S . -B build
+cmake --preset release && cmake --build --preset release && ctest --preset release
 ```
 - Without `CMAKE_BUILD_TYPE`, CMake builds with **no optimisation**. Benchmarks would be meaningless.
-- A typo such as `CMAKE_BUILT_TYPE` is **silently ignored**, with the same result.
+- A typo such as `CMAKE_BUILT_TYPE` is **silently ignored**, so `CMakeLists.txt` now falls back to Release when no type is set.
+- `CMakePresets.json` stores the settings by name. `asan` and `tsan` build the same tests with sanitizers, for memory errors and data races.
 
 ---
 
@@ -916,6 +917,7 @@ void prepare_symbol(std::span<const core::Symbol> symbols);
 
 ### 13.4 Read-only access
 - `find_book()` is `const` and returns a pointer, or `nullptr` for an unknown symbol. Code that only *looks* at a book (market data, tests) can't modify it and can't accidentally create one.
+- The book's own views are `best_bid()`, `best_ask()`, `live_orders()`, `live_levels()` and `copy_levels()`. The first two return a pointer into the pool, so don't keep it past the next order. `copy_levels()` copies the visible depth and has no such limit.
 
 ---
 

@@ -13,3 +13,6 @@ build/
 
 # clangd index cache
 .cache/
+
+# Extra build folders (sanitizer presets)
+build-*/
