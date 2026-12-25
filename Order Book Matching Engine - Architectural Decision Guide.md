@@ -604,6 +604,7 @@ using AskMap = std::pmr::map<core::Price, Level*, std::less<core::Price>>;     /
 ### 9.3 A multimap for stop orders
 - Stop orders are keyed by **trigger price**, and many orders can share one. `std::map` allows one value per key; `std::multimap` allows many.
 - Entries with equal keys stay in **insertion order**, so time priority among stops at the same trigger price comes for free.
+- The two sides sort in **opposite directions**: buy stops lowest trigger first, sell stops highest first. `begin()` is then always the next stop the price will reach (12.7).
 
 ### 9.4 Cached best bid and best ask
 ```cpp
@@ -835,18 +836,23 @@ The trade-off:
 
 ### 12.7 Stop orders: parked until the price reaches them
 - A stop order doesn't rest at a price level, because it isn't live yet. `park_stop_order()` stores it in `stop_buys_` or `stop_sells_`, keyed by trigger price (9.3).
-- After trades happen, `trigger_stop_orders()` compares every parked stop with `last_trade_price_`:
+- `trigger_stop_orders()` compares the first stop on each side with `last_trade_price_`:
 
-| Stop side | Triggers when | How it's found |
+| Stop side | Triggers when | Next one to check |
 |---|---|---|
-| Buy stop | last price has **risen** to the trigger or above | from `begin()` (lowest trigger) while trigger ≤ last price |
-| Sell stop | last price has **fallen** to the trigger or below | `lower_bound(last price)`: every trigger ≥ last price |
+| Buy stop | last price has **risen** to the trigger or above | `begin()` of `stop_buys_`, the **lowest** trigger |
+| Sell stop | last price has **fallen** to the trigger or below | `begin()` of `stop_sells_`, the **highest** trigger |
 
-- **When:** stops are checked **once, after the incoming order has finished its whole sweep**, never in the middle of it. The order that caused the trades keeps its priority:
-  - Example: 5 shares rest at 100 and 5 at 101, and a buy stop waits at 100. Someone buys 10 at a limit of 101. They must get **all 10**. If stops were checked after each level, the stop would trigger once the 100 level traded and take the 5 at 101 first, leaving the original buyer with only 5.
-  - The incoming order was already being matched when the stop's trigger price was reached. Letting the stop cut in would reward an order that arrived later.
+- **Highest sell stop first:** if the price gaps from 100 to 90, it passed a stop at 98 before one at 95, so the 98 sells first and gets the better price.
+- **When:** `add_order()` and `modify_order()` check stops **after the incoming order has completely finished**: swept, then filled, rested or cancelled. This matters for two reasons:
+  - **The book must never be crossed.** Someone buys 20 at 100, 5 are for sale, and a stop-limit sell at 100 is waiting. If the stop fired before the remaining 15 rested, it would find no buyer and rest at 100, leaving a bid and an ask at the same price. Fired afterwards, it sells into those 15.
+  - **The order that caused the trades keeps its priority:**
+    - Example: 5 shares rest at 100 and 5 at 101, and a buy stop waits at 100. Someone buys 10 at a limit of 101. They must get **all 10**. If stops were checked after each level, the stop would trigger once the 100 level traded and take the 5 at 101 first, leaving the original buyer with only 5.
+    - The incoming order was already being matched when the stop's trigger price was reached. Letting the stop cut in would reward an order that arrived later.
 - On triggering, `activate_stop_order()` converts it: `STOP` becomes `MARKET`, `STOP_LIMIT` becomes `LIMIT`. Then it goes through the normal lifecycle (12.1).
-- **Cascades:** a triggered stop can trade, which changes the last price, which can trigger more stops. The `do { ... } while (triggered_any)` loop repeats until a pass triggers nothing. This is how real markets get stop-loss cascades, where a falling price sets off a chain of sell stops.
+- **Cascades:** a triggered stop can trade, which changes the last price, which can trigger more stops. The loop fires **one stop at a time**, lets it finish, then looks again until no stop is ready. Because it's a loop and not a function calling itself, a cascade of 60,000 stops uses no extra stack. This is how real markets get stop-loss cascades, where a falling price sets off a chain of sell stops.
+- **A policy choice:** if buy and sell stops are both ready, buy stops go first. That order is a decision, not a market standard. What matters is that it's fixed, so a replay gives the same result (7.2).
+- **A stop that arrives late:** if the last price is already past its trigger when it arrives, it fires at once.
 - Stops can't be modified (`INVALID_MODIFICATION`). That keeps the stop maps simple: an entry never has to move to another trigger price.
 
 ### 12.8 Cancel

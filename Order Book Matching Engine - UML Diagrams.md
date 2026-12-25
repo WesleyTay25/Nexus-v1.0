@@ -163,6 +163,8 @@ flowchart TD
     BUILD_M --> EIO
 
     EIO[["execute_inbound_order()<br/>see diagram 3b"]]
+    STOPCHK{"trigger_stop_orders()<br/>is a stop ready?"}
+    FIRE[["activate_stop_order()<br/>STOP → MARKET<br/>STOP_LIMIT → LIMIT<br/>see diagram 3b"]]
 
     REJ_A --> DONE
     REJ_POOL --> DONE
@@ -171,7 +173,10 @@ flowchart TD
     CANCEL --> DONE
     REDUCE --> DONE
     NOOP --> DONE
-    EIO --> DONE
+    EIO --> STOPCHK
+    STOPCHK -- "yes: fire one,<br/>then look again" --> FIRE
+    FIRE --> STOPCHK
+    STOPCHK -- "no" --> DONE
     DONE["return events()<br/>std::span&lt;const Event&gt;"] --> STOP(("end"))
 ```
 
@@ -201,15 +206,10 @@ flowchart TD
         FIFO -- "no" --> MORE{"aggressor has qty and<br/>next level marketable?"}
         MORE -- "yes" --> LEVEL
         MORE -- "no: sweep finished" --> REFRESH["refresh_best_level()<br/>once, after the sweep"]
-        REFRESH --> STOPCHK{"a trade happened?"}
-        STOPCHK -- "yes" --> TRIGGER["trigger_stop_orders()<br/>once, after the sweep<br/>STOP → MARKET<br/>STOP_LIMIT → LIMIT"]
     end
 
-    TRIGGER -. "each triggered stop<br/>re-enters this lifecycle" .-> IN
-
     MATCH -- "no" --> FILLED
-    STOPCHK -- "no" --> FILLED
-    TRIGGER --> FILLED
+    REFRESH --> FILLED
     FILLED{"aggressor<br/>fully filled?"}
     FILLED -- "yes" --> RFILL["emit aggressor fill<br/>retire_order(FILLED)"]
     FILLED -- "no" --> RESTOK{"allows_resting()?<br/>LIMIT, GTC, ICEBERG,<br/>POST_ONLY, STOP_LIMIT"}
@@ -227,5 +227,6 @@ flowchart TD
 - **Diamonds** are decisions, **rectangles** are actions, and the inner box in 3b is the matching loop (guide 12.2).
 - Every path in 3a ends at the same place: `return events()`. The caller gets every event this request produced, in order (guide 11.1).
 - **Rejections never change the book.** Every reject branch exits before anything is allocated or inserted.
-- **Three entry points, one lifecycle:** a new order, a modify's replacement and a triggered stop all enter 3b (guide 12.1). The dotted arrow is the **stop cascade** (guide 12.7): a triggered stop goes through the same lifecycle and can trade, which can trigger more stops.
-- `refresh_best_level()` and `trigger_stop_orders()` run **once, after the whole sweep**, not after each level (guide 12.6, 12.7). The incoming order takes every level it can reach before any stop it triggered gets to trade, and the map of levels is rescanned once instead of once per level.
+- **Three entry points, one lifecycle:** a new order, a modify's replacement and a triggered stop all enter 3b (guide 12.1). The loop at the end of 3a is the **stop cascade** (guide 12.7): each triggered stop goes through the same lifecycle and can trade, which can make more stops ready.
+- `refresh_best_level()` runs **once, after the whole sweep**, not after each level (guide 12.6), so the map of levels is rescanned once instead of once per level.
+- `trigger_stop_orders()` runs in 3a, only after 3b is **completely done** (guide 12.7). The incoming order takes every level it can reach and rests its remainder before any stop gets to trade.

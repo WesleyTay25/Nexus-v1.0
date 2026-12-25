@@ -66,7 +66,10 @@ namespace Nexus::matching{
     class OrderBook { // we will have two maps, one for bid and one for ask. Bid maps needs to be in descending order while ask maps needs to be in ascending order
         using BidMap = std::pmr::map<core::Price, Level *, std::greater<core::Price>>;
         using AskMap = std::pmr::map<core::Price, Level *, std::less<core::Price>>;
-        using StopMap = std::pmr::multimap<core::Price, Order *>; // we need a multimap to map multiple identical Price levels to different orders
+        // we need a multimap to map multiple identical Price levels to different orders
+        // buy stops fire as the price rises so lowest trigger first, sell stops fire as the price falls so highest trigger first
+        using StopBuyMap = std::pmr::multimap<core::Price, Order *, std::less<core::Price>>;
+        using StopSellMap = std::pmr::multimap<core::Price, Order *, std::greater<core::Price>>;
         using OrderMap = std::pmr::unordered_map<core::OrderId, OrderRecord>; // Unordered map lookup function is O(1)
         
         // We want to calculate the amount of memory that should be predetermined for each map
@@ -147,6 +150,7 @@ namespace Nexus::matching{
 
                 // matching logic
                 execute_inbound_order(*order, timestamp, true); // shared lifecycle of 3 starting points (fresh inbound, stop triggered order, modify order)
+                trigger_stop_orders(timestamp); // order may already be freed here, so don't touch it
                 return events();
             }
 
@@ -243,6 +247,7 @@ namespace Nexus::matching{
             orders_[order_id] = OrderRecord{.order = replacement, .last_status = core::OrderStatus::NEW};
 
             execute_inbound_order(*replacement, timestamp, true);
+            trigger_stop_orders(timestamp);
             return events();
         }
 
@@ -565,38 +570,30 @@ namespace Nexus::matching{
             return aggressor.price <= resting_price; // SELL
         }
 
-        void trigger_stop_orders(core::TimeStamp event_timestamp) noexcept {
-            // as soon as we trigger a stop order, we make it marketable and we have to execute trade order as if it were a market order immediately
-            // activating one stop order may submit a market order which executes a trade which will change the last trade price causing more stop orders to be eligible
-            bool triggered_any = false; // keep track if we triggered anything
+        // Called only after the incoming order has completely finished (filled, rested or cancelled)
+        // If stops fired while its remainder was still waiting to rest, a stop limit could rest at a price that crosses it
+        void trigger_stop_orders(core::TimeStamp event_timestamp) {
+            if (last_trade_price_ == 0) { return; } // nothing has traded yet, so there is no price to compare with
 
-            // O(Klogn) where k is number of trade orders while N is number of stop orders
-            do {
-                triggered_any = false;
-
-                while (!stop_buys_.empty()){
-                    auto stop_it = stop_buys_.begin();
-                    if (stop_it->first > last_trade_price_){
-                        break;
-                    }
-                    Order *order = stop_it->second;
-                    stop_buys_.erase(stop_it);
-                    activate_stop_order(*order, event_timestamp);
-                    triggered_any = true;
+            // One stop per pass: it finishes completely, then we look again because its trades may have moved the last price
+            // This is what makes a long cascade a loop instead of recursion
+            // O(KlogN) where K is number of triggered stops while N is number of parked stops
+            while (true) {
+                Order *order = nullptr;
+                // buy stops go before sell stops when both are ready
+                if (!stop_buys_.empty() && stop_buys_.begin()->first <= last_trade_price_) {
+                    order = stop_buys_.begin()->second;
+                    stop_buys_.erase(stop_buys_.begin());
                 }
-
-                while (true) {
-                    auto stop_it = stop_sells_.lower_bound(last_trade_price_); // first element of stop_sells map
-                    if (stop_it == stop_sells_.end()){
-                        break;
-                    }
-
-                    Order *order = stop_it->second;
-                    stop_sells_.erase(stop_it);
-                    activate_stop_order(*order, event_timestamp);
-                    triggered_any = true;
+                else if (!stop_sells_.empty() && stop_sells_.begin()->first >= last_trade_price_) {
+                    order = stop_sells_.begin()->second;
+                    stop_sells_.erase(stop_sells_.begin());
                 }
-            } while (triggered_any);
+                else {
+                    return; // no stop is ready
+                }
+                activate_stop_order(*order, event_timestamp);
+            }
         }
 
         void activate_stop_order(Order &order, core::TimeStamp event_timestamp){ // we change the type of order from stop to either market or limit order and execute the inbound order (whole process)
@@ -622,12 +619,8 @@ namespace Nexus::matching{
                 match_fifo_at_level(aggressor, *level, event_timestamp, last_fill_price); // each price level has a FIFO queue, enter the FIFO queue
             }
 
-            // runs once, after the whole sweep: the aggressor finishes taking every level it can reach before any stop it triggered gets to trade
-            // doing this per level lets triggered stops jump ahead of the aggressor, and rescans the map after every level (very slow on big sweeps)
+            // runs once, after the whole sweep: doing this per level rescans the map after every level (very slow on big sweeps)
             refresh_best_level(resting_side);
-            if (last_fill_price != 0){
-                trigger_stop_orders(event_timestamp); // check if there is any stop order triggered after a trade occurs
-            }
         }
         
         void match(Order &aggressor, core::TimeStamp event_timestamp, core::Price &last_fill_price){
@@ -699,7 +692,16 @@ namespace Nexus::matching{
         }
 
         void erase_stop_reference(const Order &order){
-            StopMap &stops = order.side == core::Side::BUY ? stop_buys_ : stop_sells_;
+            if (order.side == core::Side::BUY){
+                erase_stop(stop_buys_, order);
+            }
+            else {
+                erase_stop(stop_sells_, order);
+            }
+        }
+
+        template <typename StopMap> // the two stop maps sort differently, so they are different types
+        static void erase_stop(StopMap &stops, const Order &order){
             const auto [first, last] = stops.equal_range(order.trigger_price);
             for (auto it = first; it != last; ++it){
                 if (it->second == &order){
@@ -882,8 +884,8 @@ namespace Nexus::matching{
 
         BidMap bids_;
         AskMap asks_;
-        StopMap stop_buys_;
-        StopMap stop_sells_;
+        StopBuyMap stop_buys_;
+        StopSellMap stop_sells_;
         OrderMap orders_;
 
         Level *best_bid_{nullptr};
