@@ -78,7 +78,8 @@ namespace Nexus::matching{
         SequenceNumber sequence_number;
         TimeStamp timestamp;
         OrderId order_id;
-        Quantity new_quantity;
+        Quantity new_quantity; // everything left, hidden included. For the owner only
+        Quantity display_quantity; // the visible part, safe to publish as market data
     };
 
     struct OrderPartiallyFilled {

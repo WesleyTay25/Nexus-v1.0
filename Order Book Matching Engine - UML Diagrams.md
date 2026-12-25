@@ -98,7 +98,7 @@ flowchart TB
     end
 
     BEST["best_bid_ · best_ask_<br/>cached Level*"]
-    LVL["Level<br/>price, total_quantity, order_count<br/>head → … → tail"]
+    LVL["Level<br/>price, order_count<br/>total_quantity (visible), hidden_quantity<br/>head → … → tail"]
     ORD["Order<br/>id, side, price, quantities, type, status<br/>prev · next · parent_level"]
 
     API --> IDX
@@ -154,7 +154,7 @@ flowchart TD
     FIND_M -- "yes" --> CHECK_M{"stop order, quantity 0,<br/>price ≤ 0, or post-only<br/>that would now trade?"}
     CHECK_M -- "yes" --> REJ_M["emit OrderRejected"]
     CHECK_M -- "no" --> KIND{"what changed?"}
-    KIND -- "same price,<br/>smaller quantity" --> REDUCE["reduce_order_quantity()<br/>keeps time priority<br/>emit OrderReduced if visible qty changed"]
+    KIND -- "same price,<br/>smaller quantity" --> REDUCE["reduce_order_quantity()<br/>keeps time priority<br/>emit OrderReduced"]
     KIND -- "nothing" --> NOOP["no change"]
     KIND -- "new price or<br/>larger quantity" --> REPLACE["emit OrderCancelled<br/>retire_order(old)<br/>loses time priority"]
     REPLACE --> ALLOC_M{"allocate replacement<br/>slot free?"}

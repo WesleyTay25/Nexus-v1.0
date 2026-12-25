@@ -191,7 +191,7 @@ namespace Nexus::support {
                 order.quantity = quantity;
                 order.display = std::min(order.display, quantity);
                 out_.push_back(
-                    Event::make(matching::OrderReduced{++seq_, now_, id, quantity}));
+                    Event::make(matching::OrderReduced{++seq_, now_, id, quantity, order.display}));
                 return;
             }
             if (order.type == Type::POST_ONLY && crosses(order.side, price)) {

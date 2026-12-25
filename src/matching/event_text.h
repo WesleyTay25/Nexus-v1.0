@@ -31,7 +31,8 @@ namespace Nexus::matching{
             }
             case EventType::ORDER_REDUCED: {
                 const auto &reduced = payload.order_reduced;
-                return "reduced #" + text(reduced.order_id) + " to " + text(reduced.new_quantity);
+                return "reduced #" + text(reduced.order_id) + " to " + text(reduced.new_quantity) +
+                    " showing " + text(reduced.display_quantity);
             }
             case EventType::ORDER_PARTIALLY_FILLED: {
                 const auto &partial = payload.order_partially_filled;
@@ -91,6 +92,7 @@ namespace Nexus::matching{
                 mix(payload.order_reduced.sequence_number);
                 mix(payload.order_reduced.order_id);
                 mix(payload.order_reduced.new_quantity);
+                mix(payload.order_reduced.display_quantity);
                 break;
             case EventType::ORDER_PARTIALLY_FILLED:
                 mix(payload.order_partially_filled.sequence_number);

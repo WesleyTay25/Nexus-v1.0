@@ -151,7 +151,7 @@ namespace {
     // Buying 20 afterwards proves only 15 were left: 10 showing, then 5 hidden
     TEST_F(OrderBookTest, ReducingOnlyHiddenQuantityIsStillAcknowledged) {
         add(1, SELL, 100, 30, OrderType::ICEBERG, 0, 10);
-        EXPECT_EQ(modify(1, 15, 100), (Lines{"reduced #1 to 15"}));
+        EXPECT_EQ(modify(1, 15, 100), (Lines{"reduced #1 to 15 showing 10"}));
         EXPECT_EQ(trades(add(2, BUY, 100, 20)),
             (Lines{"trade buy #2 sell #1 10 @ 100", "trade buy #2 sell #1 5 @ 100"}));
     }

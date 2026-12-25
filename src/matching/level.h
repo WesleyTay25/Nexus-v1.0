@@ -7,10 +7,11 @@ namespace Nexus::matching{
 
     struct alignas(64) Level{
         core::Price price{0};
-        core::Quantity total_quantity{0};
+        core::Quantity total_quantity{0}; // visible quantity only, this is what the market sees
         std::uint32_t order_count{0};
         Order *head{nullptr};
         Order *tail{nullptr};
+        std::uint64_t hidden_quantity{0}; // iceberg quantity not showing yet, counted by fill or kill but never published
 
         void add_order(Order *order) noexcept {
 
@@ -27,6 +28,7 @@ namespace Nexus::matching{
             }            
             tail = order;
             total_quantity += order->display_quantity;
+            hidden_quantity += order->hidden_quantity;
             ++order_count;
         };
 
@@ -46,6 +48,7 @@ namespace Nexus::matching{
             }
 
             total_quantity -= order->display_quantity;
+            hidden_quantity -= order->hidden_quantity;
             --order_count;
 
             // removing all pointers from order

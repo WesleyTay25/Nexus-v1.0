@@ -309,20 +309,21 @@ namespace Nexus::matching{
             return best_opposite->price >= price;
         }
 
+        // counts hidden iceberg quantity too, because matching will trade through it
         [[nodiscard]] core::Quantity available_liquidity(core::Side side, core::Price limit_price) const noexcept {
             std::uint64_t available = 0;
             if (side == core::Side::BUY) {
                 for (const auto &[price, level] : asks_){
                     if (level == nullptr) { continue; }
                     if (price > limit_price){ break; }
-                    available += level->total_quantity;
+                    available += level->total_quantity + level->hidden_quantity;
                 }
             }
             else {
                 for (const auto &[price, level] : bids_){
                     if (level == nullptr) { continue; }
                     if (price < limit_price){ break; }
-                    available += level->total_quantity;
+                    available += level->total_quantity + level->hidden_quantity;
                 } 
             }
             return static_cast<core::Quantity>(std::min<std::uint64_t>(available, std::numeric_limits<core::Quantity>::max()));
@@ -717,7 +718,6 @@ namespace Nexus::matching{
         }
 
         void reduce_order_quantity(Order &order, core::Quantity new_quantity, core::TimeStamp event_timestamp){
-            const core::Quantity old_display_quantity = order.display_quantity;
             const core::Quantity reduction = order.quantity - new_quantity;
             order.quantity = new_quantity;
 
@@ -725,6 +725,9 @@ namespace Nexus::matching{
                 core::Quantity remaining_reduction = reduction;
                 const core::Quantity hidden_reduction = std::min(remaining_reduction, order.hidden_quantity);
                 order.hidden_quantity -= hidden_reduction;
+                if (order.parent_level != nullptr){
+                    order.parent_level->hidden_quantity -= hidden_reduction; // keep the level total in step
+                }
                 remaining_reduction -= hidden_reduction;
 
                 if(remaining_reduction > 0){
@@ -742,9 +745,7 @@ namespace Nexus::matching{
 
             orders_[order.id].last_status = core::OrderStatus::ACCEPTED;
 
-            if (order.parent_level != nullptr && order.display_quantity != old_display_quantity){
-                emit_reduced(event_timestamp, order.id, order.display_quantity);
-            }
+            emit_reduced(event_timestamp, order); // always answer the owner, even if only hidden quantity changed
         }
 
         // -------------------------- EMIT EVENTS -------------------------------
@@ -756,12 +757,13 @@ namespace Nexus::matching{
             event_storage_[event_count_++] = event;
         }
 
-        void emit_reduced(core::TimeStamp timestamp, core::OrderId order_id, core::Quantity new_qty) {
+        void emit_reduced(core::TimeStamp timestamp, const Order &order) {
             push_event(Event::make(OrderReduced{
             .sequence_number = next_sequence(),
             .timestamp = timestamp,
-            .order_id = order_id,
-            .new_quantity = new_qty,
+            .order_id = order.id,
+            .new_quantity = order.quantity,
+            .display_quantity = order.display_quantity,
             }));
         }
 

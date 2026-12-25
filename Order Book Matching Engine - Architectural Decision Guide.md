@@ -505,9 +505,11 @@ struct alignas(64) Level {
     std::uint32_t order_count;
     Order* head;  // oldest, matches first
     Order* tail;  // newest, joins here
+    std::uint64_t hidden_quantity; // iceberg quantity not showing yet
 };
 ```
 - One `Level` per price on each side of the book. It holds every resting order at that price **in arrival order**, which is exactly time priority (5.1).
+- **`total_quantity` is what the market sees, `hidden_quantity` is what icebergs still hold back.** Keeping both totals on the level lets a fill-or-kill check add up levels without visiting every order (11.5).
 - **`head` = the oldest order** (next to trade), **`tail` = the newest** (where new orders join).
 - **Why a linked list and not `std::vector` / `std::deque`?**
   - Cancels remove orders from the **middle**. A vector would need to shift every later element (O(n)); a linked list just re-links two neighbours (O(1)).
@@ -750,6 +752,8 @@ return static_cast<core::Quantity>(std::min<std::uint64_t>(available, max_quanti
 ```
 - Each level's quantity fits in 32 bits, but the **sum of many levels** may not. Unsigned overflow wraps silently, so a very deep book could look almost empty.
 - Adding in 64 bits and then **clamping** to the 32-bit maximum avoids that. Clamping is safe here because no single order can ask for more than that maximum.
+- **Hidden iceberg quantity counts:** each level adds `total_quantity + hidden_quantity`. Matching refills an iceberg and keeps trading with it, so a fill-or-kill that needs the hidden part really can fill.
+- ⚠ **This leaks a little:** a fill-or-kill that fills for more than the visible size shows that an iceberg is there. Any order large enough reveals the same thing by trading.
 
 ### 11.6 Running out of event space aborts
 ```cpp
@@ -897,7 +901,8 @@ Details:
 - **Except a post-only order.** If its new price would trade, the modify is rejected with `POST_ONLY_WOULD_CROSS`. Post-only is a promise never to take liquidity (and never to pay the taker fee), so it has to hold after a modify too.
 - **Every check runs before the old order is cancelled**, so a rejected modify leaves the original order and its place in the queue untouched. A price of 0 or below is rejected the same way as on a new order.
 - For an iceberg, a reduction comes out of the **hidden** quantity first, so the visible slice (and its place) is preserved as long as possible.
-- `OrderReduced` is only emitted when the **visible** quantity changes. A reduction that only touches hidden size isn't visible to the market, so nothing is published.
+- `OrderReduced` is emitted for **every** reduction, even one that only touches hidden size. The owner asked for a change and must be told it happened.
+- It carries two numbers: `new_quantity` is everything left (for the owner), `display_quantity` is the visible part. Market data must publish only `display_quantity`, otherwise it gives away the iceberg.
 
 ---
 
