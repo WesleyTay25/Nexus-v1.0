@@ -398,22 +398,6 @@ namespace Nexus::matching{
             emit_rested(event_timestamp, order);
         }
 
-        void match_fifo_at_level(Order &aggressor, Level &level, core::TimeStamp event_timestamp, core::Price &last_fill_price){
-              while (aggressor.quantity > 0 && !level.is_empty()){
-                Order *passive = level.front();
-                if (passive == nullptr) { break; } // FIFO queue is empty
-                if (passive->display_quantity == 0){ 
-                    if (passive->hidden_quantity > 0) { // if display is 0 while hidden != 0, this order is an iceberg, we need to replenish display quantity and append it back to queue
-                        replenish_iceberg(*passive, event_timestamp);
-                        continue;
-                    }
-                    break; // else means that the passive order hence been fulfilled
-                }
-                const core::Quantity trade_quantity = std::min(aggressor.quantity, passive->display_quantity);
-                execute_trade_slice(aggressor, *passive, trade_quantity, event_timestamp, last_fill_price); // execute trade now
-            }
-        }
-
         void refresh_best_level(core::Side side) noexcept { // we have update next best price level after a trade
             if (side == core::Side::BUY){
                 best_bid_ = first_active_level(bids_);
@@ -510,9 +494,10 @@ namespace Nexus::matching{
             }
 
             orders_[order.id] = OrderRecord{.order = nullptr, .last_status = terminal_status}; // update orderrecord
+            const core::Side side = order.side; // copy it first, order must not be touched after deallocate
             order_pool_.deallocate(&order);
             if (refresh_best && removed_best_level) {
-                refresh_best_level(order.side); // if the best level is gone, we update second best price level
+                refresh_best_level(side); // if the best level is gone, we update second best price level
             }
         }
 
@@ -612,11 +597,16 @@ namespace Nexus::matching{
         template <typename LevelMap>
         void match_against_levels(Order &aggressor, LevelMap &levels, core::Side resting_side, core::TimeStamp event_timestamp, core::Price &last_fill_price){
             for (auto level_it = levels.begin(); level_it != levels.end() && aggressor.quantity > 0; ++level_it){ // levels are already sorted to appropriate context
-                Level *level = level_it->second;
-                if (level == nullptr) { continue; }
-                if (!is_marketable(aggressor, level->price)) { break;} // if aggressor is unable to trade the best price level, quit loop
+                if (level_it->second == nullptr) { continue; }
+                if (!is_marketable(aggressor, level_it->first)) { break;} // if aggressor is unable to trade the best price level, quit loop
 
-                match_fifo_at_level(aggressor, *level, event_timestamp, last_fill_price); // each price level has a FIFO queue, enter the FIFO queue
+                // each price level has a FIFO queue, keep trading with its oldest order
+                // filling the last order also frees the level and sets the map entry to nullptr, so we check the map every time instead of holding on to a Level pointer
+                while (aggressor.quantity > 0 && level_it->second != nullptr){
+                    Order &passive = *level_it->second->front();
+                    const core::Quantity trade_quantity = std::min(aggressor.quantity, passive.display_quantity); // never 0, an iceberg is refilled as soon as its visible part runs out
+                    execute_trade_slice(aggressor, passive, trade_quantity, event_timestamp, last_fill_price); // execute trade now
+                }
             }
 
             // runs once, after the whole sweep: doing this per level rescans the map after every level (very slow on big sweeps)

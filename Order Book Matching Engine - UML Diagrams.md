@@ -195,13 +195,13 @@ flowchart TD
         MATCH{"best opposite level<br/>marketable?"}
         MATCH -- "yes" --> LEVEL["next level, best → worst<br/>(skip nullptr levels)"]
         LEVEL --> FIFO{"aggressor has qty<br/>and level not empty?"}
-        FIFO -- "yes" --> HEAD{"head order has<br/>visible qty?"}
-        HEAD -- "no, hidden qty left" --> ICE["replenish_iceberg()<br/>move to back of queue"]
-        ICE --> FIFO
-        HEAD -- "yes" --> TRADE["execute_trade_slice()<br/>trade at passive price<br/>emit Trade + passive fill"]
+        FIFO -- "yes: oldest order" --> TRADE["execute_trade_slice()<br/>trade at passive price<br/>emit Trade + passive fill"]
         TRADE --> PDONE{"passive fully filled?"}
         PDONE -- "yes" --> PRETIRE["retire_order(passive, FILLED)"]
-        PDONE -- "no" --> FIFO
+        PDONE -- "no" --> HIDDEN{"visible part used up,<br/>hidden qty left?"}
+        HIDDEN -- "yes" --> ICE["replenish_iceberg()<br/>move to back of queue"]
+        HIDDEN -- "no" --> FIFO
+        ICE --> FIFO
         PRETIRE --> FIFO
         FIFO -- "no" --> MORE{"aggressor has qty and<br/>next level marketable?"}
         MORE -- "yes" --> LEVEL

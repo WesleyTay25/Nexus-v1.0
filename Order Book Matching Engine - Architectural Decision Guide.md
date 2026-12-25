@@ -257,6 +257,13 @@ if (free_list_head_ == nullptr) [[unlikely]] { return nullptr; }
 - Before using it, construct the object: `std::construct_at(ptr, args...)` or `new (ptr) T(args...)`.
 - `deallocate()` calls the destructor (`std::destroy_at`) before returning the slot to the list. Construction and destruction should be symmetric.
 
+### 3.12 ➕ Catching reads after free
+- Reading an object after `deallocate()` is undefined behaviour, but it often **looks fine**: only the first 8 bytes are overwritten (by `next`, 3.6), and the rest still holds the old values.
+- AddressSanitizer normally catches this, but it only watches the **heap**. The pool never returns its memory to the heap, so to ASan every slot is always valid.
+- So in ASan builds the pool **poisons** a slot when it's freed and unpoisons it when it's handed out again. Any read in between stops the program with a report.
+- In normal builds the macros expand to nothing, so there's no cost.
+- **The habit it enforces:** copy what you still need *before* `deallocate()`, as `retire_order()` does with `side`.
+
 ---
 
 ## 4. SPSC queue (`src/core/spsc_queue.h`)
@@ -789,13 +796,14 @@ accept ──→ stop order? ──yes──→ park it in the stop map, done
 ```
 match()                     → is the best opposite price even reachable?
  └ match_against_levels()   → walk levels best → worst, stop at the first unmarketable price
-    └ match_fifo_at_level() → take orders from the level's head (oldest first)
-       └ execute_trade_slice() → trade min(aggressor qty, passive visible qty)
+    │                          within a level, take orders from the head (oldest first)
+    └ execute_trade_slice() → trade min(aggressor qty, passive visible qty)
 ```
 - **Price priority** comes from the map's sort order (9.1): the walk starts at `begin()`, the best price.
 - **Time priority** comes from the level's FIFO list (6.1): within a price, the head trades first.
 - The walk stops as soon as `is_marketable()` says no: a buy only trades at asks **at or below** its limit, a sell only at bids **at or above** its limit. A `MARKET` order is marketable at any price.
 - Empty levels have a `nullptr` value in the map and are skipped (12.5).
+- **The loop asks the map for the level before every trade** instead of keeping a `Level*`. Filling the last order frees its level, so a kept pointer would point at a slot that's already back in the pool (3.12).
 
 ### 12.3 The resting order sets the trade price
 ```cpp

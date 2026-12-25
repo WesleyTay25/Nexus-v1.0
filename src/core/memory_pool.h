@@ -9,6 +9,22 @@
 #include <cstddef> // size_t 
 #include <memory>
 
+// AddressSanitizer only watches the heap, and the pool never gives its memory back to the heap, so it cannot see a read of a freed slot
+// In sanitizer builds we mark (poison) freed slots ourselves, so touching one is reported. In normal builds these macros do nothing
+#if defined(__SANITIZE_ADDRESS__) // GCC
+#define NEXUS_ASAN 1
+#elif defined(__has_feature) // Clang
+#if __has_feature(address_sanitizer)
+#define NEXUS_ASAN 1
+#endif
+#endif
+#ifdef NEXUS_ASAN
+#include <sanitizer/asan_interface.h>
+#else
+#define ASAN_POISON_MEMORY_REGION(address, size) ((void)0)
+#define ASAN_UNPOISON_MEMORY_REGION(address, size) ((void)0)
+#endif
+
 // Condition: 1. O(1) Allocation 2. O(1) Deallocation 3. No call to malloc or free (no new keyword) 4. Cache aligned returns
 namespace Nexus::core{
 
@@ -42,12 +58,15 @@ namespace Nexus::core{
         MemoryPool(MemoryPool&&) = delete;
         MemoryPool& operator=(MemoryPool&&) = delete;
 
+        ~MemoryPool() { ASAN_UNPOISON_MEMORY_REGION(slots_.get(), N * sizeof(Slot)); } // hand the memory back unmarked
+
         T *allocate() noexcept {
             if(free_list_head_ == nullptr) [[unlikely]]{ // unlikely --> assembly code does predict branch not taken to save cycles + instruction cache optimisation
                 return nullptr; // no more free slots
             }
             auto* node = free_list_head_;
-            free_list_head_ = free_list_head_->next;
+            ASAN_UNPOISON_MEMORY_REGION(node, sizeof(Slot)); // must come before we read node->next
+            free_list_head_ = node->next;
             ++allocated_count;
             return reinterpret_cast<T*>(node);
         };
@@ -61,6 +80,7 @@ namespace Nexus::core{
             node->next = free_list_head_;
             free_list_head_ = node;
             --allocated_count;
+            ASAN_POISON_MEMORY_REGION(node, sizeof(Slot)); // from here on, touching this slot is a bug
             return;
         };
 
