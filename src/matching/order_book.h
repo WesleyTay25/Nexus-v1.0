@@ -501,7 +501,7 @@ namespace Nexus::matching{
             }
 
             orders_[order.id] = OrderRecord{.order = nullptr, .last_status = terminal_status}; // update orderrecord
-            const core::Side side = order.side; // copy it first, order must not be touched after deallocate
+            const core::Side side = order.side; // copy it first prevent accessing freed memory
             order_pool_.deallocate(&order);
             if (refresh_best && removed_best_level) {
                 refresh_best_level(side); // if the best level is gone, we update second best price level
