@@ -215,7 +215,7 @@ flowchart TD
     FILLED{"aggressor<br/>fully filled?"}
     FILLED -- "yes" --> RFILL["emit aggressor fill<br/>retire_order(FILLED)"]
     FILLED -- "no" --> RESTOK{"allows_resting()?<br/>LIMIT, GTC, ICEBERG,<br/>POST_ONLY, STOP_LIMIT"}
-    RESTOK -- "yes" --> REST["insert_order() into its level<br/>update best price<br/>emit OrderRested"]
+    RESTOK -- "yes" --> REST["insert_order() into its level<br/>update best price<br/>emit OrderRested<br/>(no free level: cancel instead)"]
     RESTOK -- "no: MARKET,<br/>IOC, FOK" --> KILL["emit OrderCancelled<br/>for the remainder<br/>retire_order(CANCELLED)"]
 
     PARK --> OUT

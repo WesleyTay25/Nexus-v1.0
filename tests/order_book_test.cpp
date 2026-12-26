@@ -257,13 +257,19 @@ namespace {
         EXPECT_EQ(add(258, BUY, 100, 1).back(), "rested #258 1 @ 100");
     }
 
-    // STILL FAILS: waits for the price level fix, after the first benchmark. The book holds 32 price levels. An order at a 33rd price is cancelled, not a crash, and an existing price still works
+    // Guards fix 1.8. The book holds 32 price levels. An order at a 33rd price is cancelled, not a crash, and an existing price still works
+    // Moving an order to a 33rd price cancels it too. Once a level empties, new prices work again
     TEST_F(OrderBookTest, NoRoomForAnotherLevelCancelsInsteadOfAborting) {
         for (core::OrderId id = 1; id <= 32; ++id) {
             add(id, BUY, static_cast<core::Price>(id), 1);
         }
         EXPECT_EQ(add(33, BUY, 33, 1).back(), "cancelled #33 1");
+        EXPECT_EQ(book->best_bid()->price, 32) << "the cancelled order must not become the best bid";
         EXPECT_EQ(add(34, BUY, 5, 1).back(), "rested #34 1 @ 5");
+        EXPECT_EQ(modify(34, 1, 40).back(), "cancelled #34 1");
+        EXPECT_EQ(book->live_orders(), 32U);
+        cancel(1);
+        EXPECT_EQ(add(35, BUY, 33, 1).back(), "rested #35 1 @ 33");
     }
 
     // Guards fix 1.6. Each side holds 16 stops. The 17th buy stop is rejected, the sell side is unaffected, and cancelling a stop makes room again

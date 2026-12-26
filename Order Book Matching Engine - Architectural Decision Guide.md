@@ -771,6 +771,7 @@ if (event_count_ >= EventCapacity) [[unlikely]] { std::abort(); }
 - The alternative is dropping events. A dropped `Trade` means the book changed but nobody was told, so client positions and the audit log would be wrong.
 - **Stopping loudly beats continuing with corrupt records**, especially since a crashed engine can be recovered from its log (8.1).
 - Compare pool exhaustion (3.10), which only rejects one order: nothing has changed at that point, so it's safe to carry on.
+- A full **level** pool also affects only one order. `insert_order()` returns `false` and the order is cancelled, like an IOC that can't rest. It has never traded at that point: an order that trades and still has quantity left has emptied at least one level, so there is room for it.
 
 ---
 

@@ -417,10 +417,11 @@ namespace Nexus::matching{
             return nullptr;
         }
 
-        void insert_order(Order *order){
+        // returns false if the order needs a new price level but all LevelCapacity levels are in use. The book is then unchanged
+        [[nodiscard]] bool insert_order(Order *order){
             Level *level = find_or_create_level(order->side, order->price); 
             if (level == nullptr) [[unlikely]] {
-                std::abort();
+                return false;
             }
             level->add_order(order);
             if (order->side == core::Side::BUY){
@@ -433,6 +434,7 @@ namespace Nexus::matching{
                     best_ask_ = level;
                 }
             }
+            return true;
         }
 
         [[nodiscard]] Level *find_or_create_level(core::Side side, core::Price price){
@@ -681,14 +683,15 @@ namespace Nexus::matching{
 
             if (allows_resting(order.type)){ // add resting orders into orderbook but they must be allowed to rest
                 prepare_visible_slice(order);
-                insert_order(&order);
-                emit_rested(event_timestamp, order);
-                order.status = total_filled > 0 ? core::OrderStatus::PARTIALLY_FILLED : core::OrderStatus::ACCEPTED;
-                orders_[order.id].last_status = order.status;
-                return;
+                if (insert_order(&order)) [[likely]] {
+                    emit_rested(event_timestamp, order);
+                    order.status = total_filled > 0 ? core::OrderStatus::PARTIALLY_FILLED : core::OrderStatus::ACCEPTED;
+                    orders_[order.id].last_status = order.status;
+                    return;
+                }
             }
 
-            // if cannot be rested, we have to cancel the order
+            // if cannot be rested (not allowed to, or no price level is free), we have to cancel the order
             emit_cancelled(event_timestamp, order.id, order.quantity);
             retire_order(order, core::OrderStatus::CANCELLED);
         };
