@@ -41,7 +41,8 @@ namespace Nexus::matching{
     template<std::size_t OrderCapacity = 1000000, 
     std::size_t LevelCapacity = 10'000, 
     std::size_t EventCapacity = 262'144,
-    std::size_t StopCapacity = 65'536>
+    std::size_t StopCapacity = 65'536,
+    std::size_t RetiredHistoryCapacity = 65'536> // how many finished order IDs we remember
     class OrderBook { // we will have two maps, one for bid and one for ask. Bid maps needs to be in descending order while ask maps needs to be in ascending order
         using BidMap = std::pmr::map<core::Price, Level *, std::greater<core::Price>>;
         using AskMap = std::pmr::map<core::Price, Level *, std::less<core::Price>>;
@@ -60,9 +61,12 @@ namespace Nexus::matching{
 
         // Maps and Multimaps are implemented as Red Black Trees while unordered maps are implemented as hashtable
         // hashtable occupy more space as in addition to node, they also have a bucket array 
-        static constexpr std::size_t ORDER_INDEX_BYTES = (OrderCapacity * 128U) + (OrderCapacity * 16U); // we allocate a bit more memory for Order as it is an unordered map
+        static constexpr std::size_t ORDER_INDEX_ENTRIES = OrderCapacity + RetiredHistoryCapacity; // orders_ holds the live orders and the finished IDs we still remember
+        static constexpr std::size_t ORDER_INDEX_BYTES = (ORDER_INDEX_ENTRIES * 128U) + (ORDER_INDEX_ENTRIES * 16U); // we allocate a bit more memory for Order as it is an unordered map
         static constexpr std::size_t LEVEL_INDEX_BYTES = LevelCapacity * 128U;
         static constexpr std::size_t STOP_INDEX_BYTES = StopCapacity * 128U;
+
+        static_assert(RetiredHistoryCapacity > 0, "RetiredHistoryCapacity must be greater than 0");
 
         public:
         explicit OrderBook(core::Symbol symbol)
@@ -77,8 +81,9 @@ namespace Nexus::matching{
         stop_buys_(&stop_buy_index_buffer_),
         stop_sells_(&stop_sell_index_buffer_),
         orders_(&order_index_buffer_),
+        retired_ids_(std::make_unique<core::OrderId[]>(RetiredHistoryCapacity)),
         event_storage_(std::make_unique<Event[]>(EventCapacity)){
-            orders_.reserve(OrderCapacity); // size the bucket array once, so the hash table never has to grow in the middle of trading
+            orders_.reserve(ORDER_INDEX_ENTRIES); // size the bucket array once, so the hash table never has to grow in the middle of trading
         }
 
         OrderBook(const OrderBook &) = delete;
@@ -206,11 +211,12 @@ namespace Nexus::matching{
             const core::Quantity peak_qty = order->peak_quantity;
 
             emit_cancelled(timestamp, order_id, order->quantity);
-            retire_order(*order, core::OrderStatus::CANCELLED);
+            release_order(*order, core::OrderStatus::CANCELLED); // not retire_order, this ID is about to be live again
 
             // create new order
             Order *replacement = order_pool_.allocate();
-            if (replacement == nullptr) [[unlikely]] {
+            if (replacement == nullptr) [[unlikely]] { // can't really happen, we just gave a slot back
+                remember_retired(order_id);
                 emit_rejected(timestamp, order_id, ReasonCode::ORDER_POOL_EXHAUSTED);
                 return events();
             }
@@ -475,7 +481,29 @@ namespace Nexus::matching{
                                     });
         }
 
+        // the order is finished for good: free it, but remember its ID for a while
         void retire_order(Order &order, core::OrderStatus terminal_status, bool refresh_best = true){
+            const core::OrderId order_id = order.id; // copy it first, release_order frees the order
+            release_order(order, terminal_status, refresh_best);
+            remember_retired(order_id);
+        }
+
+        // Keeps the last RetiredHistoryCapacity finished IDs and forgets the oldest, so orders_ stops growing
+        // retired_ids_ is a ring buffer: once full, the next slot to write always holds the oldest ID
+        // An ID in here is never live: a remembered ID can't be reused, and a modify doesn't come through here
+        void remember_retired(core::OrderId order_id){
+            if (retired_count_ == RetiredHistoryCapacity){
+                orders_.erase(retired_ids_[retired_next_]);
+            }
+            else {
+                ++retired_count_;
+            }
+            retired_ids_[retired_next_] = order_id;
+            retired_next_ = (retired_next_ + 1U) % RetiredHistoryCapacity;
+        }
+
+        // takes the order out of its price level or stop map and gives its memory back
+        void release_order(Order &order, core::OrderStatus terminal_status, bool refresh_best = true){
             bool removed_best_level = false;
             if (order.parent_level != nullptr) { // if price level still remains, we remove order from price level
                 Level *level = order.parent_level;
@@ -879,6 +907,10 @@ namespace Nexus::matching{
 
         core::MemoryPool<Order, OrderCapacity> order_pool_{};
         core::MemoryPool<Level, LevelCapacity> level_pool_{};
+
+        std::unique_ptr<core::OrderId[]> retired_ids_; // ring buffer of finished order IDs
+        std::size_t retired_count_{0};
+        std::size_t retired_next_{0};
 
         std::unique_ptr<Event[]> event_storage_;
         std::size_t event_count_{0};

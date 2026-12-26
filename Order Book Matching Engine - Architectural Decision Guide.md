@@ -632,7 +632,9 @@ struct OrderRecord { Order* order; core::OrderStatus last_status; };
 - That lets the book:
   - detect a **reused order ID**, even after the original order is gone,
   - tell "this order never existed" (`ORDER_NOT_FOUND`) from "it already finished" (`ORDER_NOT_ACTIVE`).
-- **The cost:** records for finished orders stay in the map and use up its capacity (9.8).
+- Finished IDs can't be kept forever, so the book remembers the last `RetiredHistoryCapacity` of them (65,536 by default). `remember_retired()` writes each finished ID into a ring buffer and erases the oldest one from the map.
+- **The cost:** a small extra step for every finished order. Once an ID is forgotten, cancelling it gives `ORDER_NOT_FOUND`, and a new order could use it again.
+- A modify at a new price cancels and re-adds the same ID. That is not a real finish, so it calls `release_order()` and the ID is not recorded.
 
 ### 9.6 `PriceLevelView`: a read-only snapshot
 - It holds just a price and a quantity, copied by value.
@@ -684,12 +686,13 @@ The code budgets **128 bytes per node**. Measured on this Mac:
 | `unordered_map<OrderId, OrderRecord>` | 40 bytes | 1 pointer (next), cached hash, key, value |
 
 - ⚠ Only tree nodes have three pointers. Hash nodes have one.
-- The hash table also needs a separate **bucket array**, which is why `ORDER_INDEX_BYTES` adds 16 bytes per order.
+- The hash table also needs a separate **bucket array**, which is why `ORDER_INDEX_BYTES` adds 16 bytes per entry.
+- The order index has room for every live order **and** every finished ID we still remember (`ORDER_INDEX_ENTRIES`, 9.5).
 - Node sizes differ between standard libraries, so the generous margin is deliberate.
 
 ### 10.5 `reserve()` prevents a rehash
 ```cpp
-orders_.reserve(OrderCapacity);
+orders_.reserve(ORDER_INDEX_ENTRIES);
 ```
 - When a hash table gets too full, it allocates a bigger bucket array and relinks every element. With a million orders, that's a huge latency spike at a random moment.
 - `reserve()` allocates the full bucket array at startup (8 MB for a million orders).
@@ -709,17 +712,18 @@ BidMap bids_;                             // declared after
 - Each map holds a pointer to a buffer **inside the same `OrderBook`**. If the book moved, those pointers would still refer to the old location.
 - Same idea as the memory pool (3.7), and deleting the operations turns the mistake into a compile error.
 
-### 10.8 The total cost: about 310 MB per book
+### 10.8 The total cost: about 320 MB per book
 
 | Part | Default capacity | Memory |
 |---|---|---|
-| Order index | 1,000,000 | 144 MB |
+| Order index | 1,000,000 live + 65,536 finished | 153 MB |
 | Order pool | 1,000,000 × 128 bytes | 128 MB |
 | Event storage | 262,144 × 72 bytes | 19 MB |
 | Stop indexes | 2 × 65,536 | 17 MB |
 | Level indexes | 2 × 10,000 | 2.6 MB |
+| Finished ID ring buffer | 65,536 × 8 bytes | 0.5 MB |
 
-- Each `OrderBook` handles **one symbol**, so ten symbols at these defaults need about 3.1 GB.
+- Each `OrderBook` handles **one symbol**, so ten symbols at these defaults need about 3.2 GB.
 - The capacities are template parameters, so a quiet symbol can use a smaller book.
 
 ---
@@ -839,12 +843,13 @@ When the last order leaves a level, `deactivate_level()`:
 When an order arrives at that price again, `find_or_create_level_impl()` finds the key, allocates a fresh `Level` from the pool and stores it in the existing entry.
 
 Why keep the key:
-- The maps allocate their nodes from a **monotonic buffer**, which never reuses freed memory (10.3). Erasing and re-inserting a price thousands of times a day would use up the buffer. Reusing the entry costs no buffer memory at all.
+- It started as a way to save memory: the first version used a monotonic buffer, which never reused a freed node. `RecyclingBuffer` (10.3) removed that reason.
 - Iterators stay valid: setting a value to `nullptr` doesn't change the tree, while erasing during a walk would.
 
 The trade-off:
 - Every walk has to **skip** the `nullptr` entries (`if (level == nullptr) continue;`).
 - The map keeps one node for every **distinct price ever used** in the session, so a volatile day leaves more empty entries to skip.
+- ⚠ **Known limit, kept on purpose for now.** Finding the next best price gets slower as empty entries build up, and a side runs out after about 26,000 different prices. The first benchmark measures this, then the levels get erased.
 
 ### 12.6 Keeping the best price current
 - **On insert:** `insert_order()` compares the new level with the cached best and replaces it if it's better. That's O(1).
@@ -929,7 +934,7 @@ std::map<core::Symbol, std::unique_ptr<Book>, core::SymbolLess> books_;
 ```
 - Each symbol has its own completely independent book, with its own maps, pools and event storage. Orders for AAPL can never interact with orders for MSFT.
 - **`std::unique_ptr<Book>`, not `Book` by value:**
-  - a book is huge (about 310 MB at default capacities, 10.8), and each one gets its own heap allocation,
+  - a book is huge (about 320 MB at default capacities, 10.8), and each one gets its own heap allocation,
   - `OrderBook` is deliberately non-movable (10.7), and a pointer means the map never needs to move it,
   - the book's address never changes, so pointers into it stay valid.
 - **`std::map` with `SymbolLess`** rather than a hash map: an exchange has relatively few symbols, so O(log S) lookup is cheap. Iteration order is always the same (alphabetical), which keeps anything that walks all books deterministic (7.2).
@@ -940,7 +945,7 @@ void prepare_symbol(std::span<const core::Symbol> symbols);
 ```
 - Creating a book allocates and zero-fills hundreds of megabytes. That's far too slow to happen while orders are waiting.
 - `prepare_symbol()` creates a book for every listed symbol **before trading starts**, so the first order for a symbol finds its book ready.
-- It's the **only** place a book is created. `process_order()` looks the symbol up, and if there's no book it returns a single `OrderRejected` with `UNKNOWN_SYMBOL`. A typo such as `AAPLL` costs one lookup instead of a 310 MB allocation on the hot path.
+- It's the **only** place a book is created. `process_order()` looks the symbol up, and if there's no book it returns a single `OrderRejected` with `UNKNOWN_SYMBOL`. A typo such as `AAPLL` costs one lookup instead of a 320 MB allocation on the hot path.
 - That event doesn't come from a book, so it has no per-book sequence number and carries **0** (2.2). The engine keeps it in its own small buffer, valid until the next call like any other result (11.1).
 
 ### 13.4 Read-only access
@@ -981,6 +986,7 @@ void prepare_symbol(std::span<const core::Symbol> symbols);
 | tagged union | a union plus a field saying which member is active; reading the wrong one is undefined behaviour |
 | PMR | `std::pmr`: lets standard containers allocate from a memory resource you supply |
 | monotonic buffer | allocates by moving a pointer; freed memory is never reused |
+| recycling buffer | like a monotonic buffer, but freed nodes go on a free list and are reused |
 | rehash | a hash table growing its bucket array and relinking every element; avoided with `reserve()` |
 | `std::span` | non-owning view of an array (pointer + length); valid only while the array's contents are |
 | price improvement | the aggressor trades at the resting order's better price, not its own limit |

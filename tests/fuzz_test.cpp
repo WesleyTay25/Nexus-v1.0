@@ -16,8 +16,8 @@ using matching::RequestAction;
 
 namespace {
 
-    // Big enough that nothing fills up, because the reference book has no limits
-    using Engine = matching::MatchingEngine<8'192, 512, 65'536, 8'192>;
+    // Big enough that nothing fills up and no finished ID is forgotten, because the reference book has no limits
+    using Engine = matching::MatchingEngine<8'192, 512, 65'536, 8'192, 8'192>;
 
     // Makes one random request: about 65% new orders of every type, 17% cancels, 18% modifies
     // Some are wrong on purpose (reused IDs, unknown IDs, zero quantity) to exercise the rejections

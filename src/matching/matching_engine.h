@@ -38,11 +38,12 @@ namespace Nexus::matching {
 
     template <
     std::size_t OrderCapacity = 1'000'000, std::size_t LevelCapacity = 10'000,
-    std::size_t EventCapacity = 262'144, std::size_t StopCapacity = 65'536>
+    std::size_t EventCapacity = 262'144, std::size_t StopCapacity = 65'536,
+    std::size_t RetiredHistoryCapacity = 65'536>
 
     class MatchingEngine{
         public:
-        using Book = OrderBook<OrderCapacity, LevelCapacity, EventCapacity, StopCapacity>; // public so tests can name the type find_book() returns
+        using Book = OrderBook<OrderCapacity, LevelCapacity, EventCapacity, StopCapacity, RetiredHistoryCapacity>; // public so tests can name the type find_book() returns
 
         // the only place books are created. Call it at startup for every tradable symbol, a book reserves a lot of memory so this must stay off the hot path
         void prepare_symbol(std::span<const core::Symbol> symbols){

@@ -24,8 +24,8 @@ namespace {
     //   8 post-only would trade   10 bad iceberg size   11 order pool full
     //   12 unknown symbol (added by fix 1.5)   13 stop book full (added by fix 1.6)
 
-    // Small capacities, so "full" is quick to reach: 256 orders, 32 price levels, 1024 events, 16 stops a side
-    using Book = matching::OrderBook<256, 32, 1024, 16>;
+    // Small capacities, so "full" is quick to reach: 256 orders, 32 price levels, 1024 events, 16 stops a side, 1024 finished IDs remembered
+    using Book = matching::OrderBook<256, 32, 1024, 16, 1024>;
 
     // Every OrderBookTest below starts with a fresh, empty book and uses these short helpers
     class OrderBookTest : public testing::Test {
@@ -256,7 +256,7 @@ namespace {
         EXPECT_EQ(add(258, BUY, 100, 1).back(), "rested #258 1 @ 100");
     }
 
-    // Guards fix 1.6. The book holds 32 price levels. An order at a 33rd price is cancelled, not a crash, and an existing price still works
+    // STILL FAILS: waits for the price level fix, after the first benchmark. The book holds 32 price levels. An order at a 33rd price is cancelled, not a crash, and an existing price still works
     TEST_F(OrderBookTest, NoRoomForAnotherLevelCancelsInsteadOfAborting) {
         for (core::OrderId id = 1; id <= 32; ++id) {
             add(id, BUY, static_cast<core::Price>(id), 1);
@@ -276,7 +276,8 @@ namespace {
         EXPECT_EQ(stop(19, BUY, 100, 1).size(), 1U) << "a cancelled stop gives its place back";
     }
 
-    // Guards fix 1.6. 200'000 orders are added and cancelled one at a time, so the book is always nearly empty and must never run out
+    // STILL FAILS: empty price levels stay in the map, so 5'000 different prices run out of room. Waits for the price level fix, after the first benchmark
+    // 200'000 orders are added and cancelled one at a time, so the book is always nearly empty and must never run out
     // Part 1 crashed here because IDs, prices and stops were never given back
     TEST_F(OrderBookTest, RunsForeverWithBoundedMemory) {
         for (core::OrderId id = 1; id <= 200'000; ++id) {
@@ -290,6 +291,20 @@ namespace {
         }
         EXPECT_EQ(book->live_orders(), 0U);
         EXPECT_EQ(book->live_levels(), 0U);
+    }
+
+    // Guards fix 1.6. Same idea with only 20 different prices: order IDs and stops never run out
+    TEST_F(OrderBookTest, OrderIdsAndStopsNeverRunOut) {
+        for (core::OrderId id = 1; id <= 200'000; ++id) {
+            const auto price = static_cast<core::Price>(id % 20 + 1);
+            if (id % 3 == 0) {
+                stop(id, BUY, price, 1);
+            } else {
+                add(id, BUY, price, 1);
+            }
+            ASSERT_EQ(cancel(id).back(), "cancelled #" + std::to_string(id) + " 1");
+        }
+        EXPECT_EQ(book->live_orders(), 0U);
     }
 
     // Guards fix 1.6. The book remembers its last 1'024 finished IDs. #1 is still known after 1'023 newer ones ('not active'), forgotten after 1'024 ('not found')
@@ -306,15 +321,31 @@ namespace {
         EXPECT_EQ(cancel(1), (Lines{"rejected #1 reason 5"})) << "1'024 newer IDs";
     }
 
-    // Guards fix 1.6. A modify retires and re-adds the same ID. Forgetting old IDs must not delete the live order
+    // Guards fix 1.6. A modify cancels and re-adds the same ID. Forgetting old IDs must not delete the live order
     TEST_F(OrderBookTest, ModifiedOrderSurvivesHistoryEviction) {
         add(1, BUY, 100, 1);
-        modify(1, 2, 100); // puts ID 1 in the history although it is live again
+        modify(1, 2, 100); // bigger quantity, so this is a cancel and re-add
         for (core::OrderId id = 2; id <= 2'000; ++id) {
             add(id, BUY, 100, 1);
             cancel(id);
         }
         EXPECT_EQ(cancel(1), (Lines{"cancelled #1 2"}));
+    }
+
+    // Guards fix 1.6. Only the real finish counts, not the earlier modify. If the modify counted too, #1 would be forgotten 500 orders too early
+    TEST_F(OrderBookTest, ModifyDoesNotShortenTheHistory) {
+        add(1, BUY, 100, 1);
+        modify(1, 2, 100);
+        for (core::OrderId id = 2; id <= 501; ++id) {
+            add(id, BUY, 100, 1);
+            cancel(id);
+        }
+        cancel(1); // the real finish
+        for (core::OrderId id = 502; id <= 1'524; ++id) { // 1'023 newer IDs
+            add(id, BUY, 100, 1);
+            cancel(id);
+        }
+        EXPECT_EQ(cancel(1), (Lines{"rejected #1 reason 6"}));
     }
 
     // Guards fix 1.1. 60'000 stops, each one setting off the next. Handling each inside the last one overflows the stack, a loop does not

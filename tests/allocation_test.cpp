@@ -30,9 +30,10 @@ namespace Nexus {
     namespace {
 
         // Builds 100'000 random requests first, then counts heap allocations while the engine processes them. There must be none
+        // Only 1'024 finished IDs are remembered, so forgetting old ones is covered too
         TEST(AllocationTest, ProcessingOrdersNeverTouchesTheHeap) {
             const core::Symbol symbol = core::make_symbol("HEAP");
-            auto engine = std::make_unique<matching::MatchingEngine<8'192, 512, 65'536, 8'192>>();
+            auto engine = std::make_unique<matching::MatchingEngine<8'192, 512, 65'536, 8'192, 1'024>>();
             engine->prepare_symbol({&symbol, 1});
 
             support::Rng rng(1);
