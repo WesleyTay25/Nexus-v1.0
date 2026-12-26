@@ -62,6 +62,11 @@ namespace Nexus::support {
             return it == resting_.end() ? nullptr : &*it->second;
         }
         [[nodiscard]] std::size_t resting_count() const { return resting_.size(); }
+        // stops still waiting for their trigger price
+        [[nodiscard]] bool is_parked(core::OrderId id) const {
+            return std::any_of(stops_.begin(), stops_.end(), [id](const Order &o) { return o.id == id; });
+        }
+        [[nodiscard]] std::size_t parked_count() const { return stops_.size(); }
         [[nodiscard]] const std::map<core::Price, Queue> &bids() const { return bids_; }
         [[nodiscard]] const std::map<core::Price, Queue> &asks() const { return asks_; }
 

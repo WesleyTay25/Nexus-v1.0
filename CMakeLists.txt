@@ -53,11 +53,13 @@ if(NEXUS_NATIVE)
     check_cxx_compiler_flag(-march=native HAS_MARCH_NATIVE)
     check_cxx_compiler_flag(-mcpu=native HAS_MCPU_NATIVE)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64" AND HAS_MCPU_NATIVE)
-        target_compile_options(Nexus_project INTERFACE -mcpu=native)
+        set(NEXUS_CPU_FLAG -mcpu=native)
     elseif(HAS_MARCH_NATIVE)
-        target_compile_options(Nexus_project INTERFACE -march=native)
+        set(NEXUS_CPU_FLAG -march=native)
     endif()
+    target_compile_options(Nexus_project INTERFACE ${NEXUS_CPU_FLAG})
 endif()
+string(TOUPPER "${CMAKE_BUILD_TYPE}" NEXUS_BUILD_TYPE_UPPER) # CMake keeps the flags of each build type in CMAKE_CXX_FLAGS_RELEASE and so on
 
 # sanitizers must be on for everything that gets linked together, including GoogleTest
 if(NEXUS_SANITIZE)
@@ -126,6 +128,7 @@ if(NEXUS_BUILD_TESTS)
         tests/order_book_test.cpp
         tests/engine_test.cpp
         tests/fuzz_test.cpp
+        tests/bench_test.cpp
     )
     target_link_libraries(unit_tests PRIVATE Nexus_project GTest::gtest_main)
     gtest_discover_tests(unit_tests) # ctest runs each test in its own process, so one crash doesn't hide the rest
@@ -138,5 +141,23 @@ if(NEXUS_BUILD_TESTS)
     endif()
 endif()
 
-## include benchmark tools if uw here
+## BENCHMARK
+
+# writes build/generated/build_info.h with the current commit, checked again on every build
+add_custom_target(
+    build_info
+    COMMAND ${CMAKE_COMMAND}
+        "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+        "-DOUTPUT=${CMAKE_BINARY_DIR}/generated/build_info.h"
+        "-DFLAGS=${CMAKE_BUILD_TYPE} ${CMAKE_CXX_FLAGS_${NEXUS_BUILD_TYPE_UPPER}} ${NEXUS_CPU_FLAG}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/bench/build_info.cmake"
+    BYPRODUCTS "${CMAKE_BINARY_DIR}/generated/build_info.h"
+    VERBATIM
+)
+
+add_executable(bench bench/bench_main.cpp)
+add_dependencies(bench build_info) # the header must exist before bench is compiled
+target_include_directories(bench PRIVATE "${CMAKE_BINARY_DIR}/generated")
+target_link_libraries(bench PRIVATE Nexus_project)
+
 # cmake doesnt compile the code -> just a translator for a different tool to do the building work

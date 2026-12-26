@@ -16,3 +16,6 @@ build/
 
 # Extra build folders (sanitizer presets)
 build-*/
+
+# Raw benchmark results (the official ones are copied into EXPERIMENTS.md)
+results/
