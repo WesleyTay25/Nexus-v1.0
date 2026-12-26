@@ -46,16 +46,18 @@ namespace Nexus::core{
         };
 
         // map nodes are approximately 40 to 48 bytes here. 
-        // Anything bigger than this is a hash table's bucket array, not a node (this is an assumption -> array could be less than 64 bytes)
-        // So a hash table must call reserve() before its first insert: its array then never grows, and never lands on the free list
+        // Anything bigger than this is a hash table's bucket array, not a node (this is an assumption -> array may take less than 64 bytes -> but isok we can handle that :)
+        // We handle it by calling reserve() before the first insert: the array then never grows, and never lands on the free list
         static constexpr std::size_t MAX_NODE_BYTES = 64U;
 
+        // checks if requested size and alignment match the nodes we hand out
         // same size is not enough, a node with a stricter alignment may not be allowed to start at this address
         [[nodiscard]] bool matches_node(std::size_t bytes, std::size_t alignment) const noexcept {
             return bytes == node_bytes_ && alignment == node_alignment_;
         }
 
         void *do_allocate(std::size_t bytes, std::size_t alignment) override {
+            // all nodes requested will go here once there are freed ones to reuse
             if (free_list_head_ != nullptr && matches_node(bytes, alignment)) { // reuse the most recently freed node
                 FreeNode *node = free_list_head_;
                 ASAN_UNPOISON_MEMORY_REGION(node, bytes); // must come before we read node->next
@@ -63,6 +65,7 @@ namespace Nexus::core{
                 return node;
             }
 
+            // nothing to reuse, means that this is the bucket array or a brand new node so bump allocator handles that
             void *address = cursor_;
             if (std::align(alignment, bytes, address, remaining_) == nullptr) [[unlikely]] { // moves address up to the alignment, nullptr if it doesn't fit
                 std::fputs("RecyclingBuffer: out of memory\n", stderr);
