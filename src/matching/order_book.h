@@ -16,6 +16,7 @@
 #include <unordered_map>
 
 #include "core/memory_pool.h"
+#include "core/recycling_buffer.h"
 #include "core/types.h"
 #include "matching/events.h"
 #include "matching/level.h"
@@ -37,28 +38,6 @@ namespace Nexus::matching{
 
     static_assert(std::is_trivially_copyable_v<PriceLevelView>);
 
-    // we use PMR to dictate where our data structures allocates its memory from. In this case, we ensuring that the data structures like std::map will touch the global heap and instead allocate memory from here
-    // We wrap the storage with a MBR so we can use memory only from storage, we set null memory resource() to ensure that it doenst access the global heap when memmory is exhausted
-    class OwnedMonotonicBuffer {
-        public:
-        explicit OwnedMonotonicBuffer(std::size_t bytes) : 
-        storage_(std::make_unique<std::byte[]>(bytes)), 
-        resource_(storage_.get(), bytes, std::pmr::null_memory_resource()) {}
-
-        OwnedMonotonicBuffer(const OwnedMonotonicBuffer &) = delete;
-        OwnedMonotonicBuffer &operator=(const OwnedMonotonicBuffer &) = delete;
-        OwnedMonotonicBuffer(OwnedMonotonicBuffer &&) = delete;
-        OwnedMonotonicBuffer &operator=(OwnedMonotonicBuffer &&) = delete;
-
-        [[nodiscard]] std::pmr::memory_resource *resource() noexcept {
-            return &resource_;
-        }
-
-        private:
-        std::unique_ptr<std::byte[]> storage_;
-        std::pmr::monotonic_buffer_resource resource_;
-    };
-
     template<std::size_t OrderCapacity = 1000000, 
     std::size_t LevelCapacity = 10'000, 
     std::size_t EventCapacity = 262'144,
@@ -72,7 +51,10 @@ namespace Nexus::matching{
         using StopSellMap = std::pmr::multimap<core::Price, Order *, std::greater<core::Price>>;
         using OrderMap = std::pmr::unordered_map<core::OrderId, OrderRecord>; // Unordered map lookup function is O(1)
         
+        // Each map takes its memory from its own RecyclingBuffer instead of the global heap (PMR lets a container use memory we supply)
         // We want to calculate the amount of memory that should be predetermined for each map
+        // Freed nodes are reused, so this has to cover what is in a map at once, not everything ever added
+        // Exception: empty price levels stay in bids_ and asks_, so those two still run out after about 2.6 * LevelCapacity different prices
         // All the maps we have are node based with each node containing around 64 bytes (key, value, 3 pointers)
         // We round it up to 128 bytes for each node as buffer for allocator's own chunk of bookkeeping and alignment rounding and other differences
 
@@ -90,13 +72,13 @@ namespace Nexus::matching{
         ask_index_buffer_(LEVEL_INDEX_BYTES),
         stop_buy_index_buffer_(STOP_INDEX_BYTES),
         stop_sell_index_buffer_(STOP_INDEX_BYTES),
-        bids_(std::greater<core::Price>{}, bid_index_buffer_.resource()),
-        asks_(std::less<core::Price>{}, ask_index_buffer_.resource()),
-        stop_buys_(stop_buy_index_buffer_.resource()),
-        stop_sells_(stop_sell_index_buffer_.resource()),
-        orders_(order_index_buffer_.resource()),
+        bids_(std::greater<core::Price>{}, &bid_index_buffer_),
+        asks_(std::less<core::Price>{}, &ask_index_buffer_),
+        stop_buys_(&stop_buy_index_buffer_),
+        stop_sells_(&stop_sell_index_buffer_),
+        orders_(&order_index_buffer_),
         event_storage_(std::make_unique<Event[]>(EventCapacity)){
-            orders_.reserve(OrderCapacity); // even with MBR, unordered map will still internally request for more memory so we ensure this doesnt happen
+            orders_.reserve(OrderCapacity); // size the bucket array once, so the hash table never has to grow in the middle of trading
         }
 
         OrderBook(const OrderBook &) = delete;
@@ -874,11 +856,11 @@ namespace Nexus::matching{
 
         core::Symbol symbol_{};
         
-        OwnedMonotonicBuffer order_index_buffer_;
-        OwnedMonotonicBuffer bid_index_buffer_;
-        OwnedMonotonicBuffer ask_index_buffer_;
-        OwnedMonotonicBuffer stop_buy_index_buffer_;
-        OwnedMonotonicBuffer stop_sell_index_buffer_;
+        core::RecyclingBuffer order_index_buffer_;
+        core::RecyclingBuffer bid_index_buffer_;
+        core::RecyclingBuffer ask_index_buffer_;
+        core::RecyclingBuffer stop_buy_index_buffer_;
+        core::RecyclingBuffer stop_sell_index_buffer_;
 
         BidMap bids_;
         AskMap asks_;

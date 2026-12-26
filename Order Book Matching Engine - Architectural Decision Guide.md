@@ -645,30 +645,35 @@ struct OrderRecord { Order* order; core::OrderStatus last_status; };
 ### 10.1 PMR: choosing where containers allocate
 - `std::map` and `std::unordered_map` allocate a node per element, normally from the global heap. That breaks the no-allocation rule (3.1).
 - **PMR** (polymorphic memory resources, `std::pmr`) lets a container take its memory from a **resource you supply**. The container code stays the same.
-- `OwnedMonotonicBuffer` allocates one large block at startup and hands it out piece by piece. The maps do **not** touch the global heap.
+- `RecyclingBuffer` (`src/core/recycling_buffer.h`) is our own resource. It allocates one large block at startup and hands it out node by node. The maps do **not** touch the global heap.
 - **The cost:** each allocation goes through a virtual call (5.4), though it's far cheaper than an unpredictable `malloc`.
 
 ### 10.2 Fail instead of falling back to the heap
-```cpp
-resource_(storage_.get(), bytes, std::pmr::null_memory_resource())
-```
-- The last argument is the **upstream**: where to get more memory when the buffer runs out. The default is the global heap.
-- `null_memory_resource()` always fails, so exhaustion is loud instead of becoming hidden heap allocations and latency spikes.
-- It fails by throwing `std::bad_alloc`. With `-fno-exceptions` (1.5) nothing in Nexus can catch it, so expect the program to **terminate**.
+- The standard library's resources ask an **upstream** for more memory when they run out, and the default upstream is the global heap.
+- `RecyclingBuffer` has no upstream. When it runs out it prints a message and **aborts**, so exhaustion is loud instead of becoming hidden heap allocations and latency spikes.
+- The capacities are checked before anything is inserted, so for orders and stops this should never happen. Price levels are the exception (10.3).
 
-### 10.3 ⚠ A monotonic buffer never reuses freed memory
-This is the biggest trade-off in the order book.
+### 10.3 Freed memory is reused
+The first version used `std::pmr::monotonic_buffer_resource`:
 - Allocation just moves a pointer forward, which is about as fast as allocation gets.
 - Deallocation does **nothing**. Erasing a map node doesn't give its space back.
 - So capacity limits the **total number of inserts over the book's lifetime**, not the number of live entries. A book that never holds more than 100 orders still runs out eventually if it keeps inserting and erasing.
 
-| | Memory pool (3.5) | Monotonic buffer |
+| | Monotonic buffer (before) | `RecyclingBuffer` (now) |
 |---|---|---|
-| Allocate | pop the free list | move a pointer |
-| Free | slot is reused | nothing happens |
-| Limited by | objects alive **at once** | **total** allocations ever made |
+| Allocate | move a pointer | pop the free list, or move a pointer if it is empty |
+| Free | nothing happens | node goes on the free list |
+| Limited by | **total** allocations ever made | nodes alive **at once** |
 
-Ways to live with it: size for a full trading session and rebuild the book between sessions, keep empty entries and reuse them instead of erasing, or use a resource that recycles memory (`std::pmr::unsynchronized_pool_resource`).
+With the default sizes, the monotonic version ran out after 174,762 stops on one side or 2.2 million orders, even with an almost empty book.
+
+- It works like the memory pool (3.5), except that the container picks the node size. The buffer learns the size and alignment when the first node is freed, and only reuses a node when **both** match.
+- That is safe because a container has exactly one node type, so its size and alignment are fixed at compile time. A test checks this for every map type the book uses.
+- One free list holds one kind of node, so each container has its **own** buffer.
+- Nodes are packed at their exact size. Rounding them up to 64 bytes was simpler, but fewer nodes fit in the cache: replacing a random order in a book of 300,000 took 380 ns instead of 253 ns.
+- It can't be cut into nodes up front, because the hash table also needs one large **bucket array** from the same buffer. The cursor hands that out first, then cuts nodes after it.
+- An old bucket array is too big to be a node and is never reused. `reserve()` makes sure there is only ever one (10.5).
+- ⚠ **Known limit:** empty price levels stay in the map (12.5), so their nodes are never freed. A side still runs out after about 26,000 **different** prices.
 
 ### 10.4 Sizing the buffers
 The code budgets **128 bytes per node**. Measured on this Mac:
@@ -688,17 +693,17 @@ orders_.reserve(OrderCapacity);
 ```
 - When a hash table gets too full, it allocates a bigger bucket array and relinks every element. With a million orders, that's a huge latency spike at a random moment.
 - `reserve()` allocates the full bucket array at startup (8 MB for a million orders).
-- With a monotonic buffer it matters twice: every rehash would also waste the old array for good (10.3).
+- It matters twice here: every rehash would also waste the old array for good (10.3).
 - ⚠ It doesn't remove all allocation. Each insert still allocates a **node**, but from the preallocated buffer.
 
 ### 10.6 Member order is part of the design
 ```cpp
-OwnedMonotonicBuffer bid_index_buffer_;  // declared first
-BidMap bids_;                            // declared after
+core::RecyclingBuffer bid_index_buffer_;  // declared first
+BidMap bids_;                             // declared after
 ```
 - C++ constructs members in **declaration order** and destroys them in **reverse**.
 - The maps use the buffers, so the buffers must be built first and destroyed last. Swapping the declarations would leave the maps using memory that isn't there.
-- The same applies inside `OwnedMonotonicBuffer`: `storage_` comes before `resource_`, which points into it.
+- The same applies inside `RecyclingBuffer`: `storage_` comes before `cursor_`, which points into it.
 
 ### 10.7 Non-copyable and non-movable
 - Each map holds a pointer to a buffer **inside the same `OrderBook`**. If the book moved, those pointers would still refer to the old location.

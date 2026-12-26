@@ -91,7 +91,7 @@ flowchart TB
     end
 
     subgraph MEM["Memory, all reserved at startup"]
-        BUF["OwnedMonotonicBuffer × 5<br/>backs the 5 index containers"]
+        BUF["RecyclingBuffer × 5<br/>backs the 5 index containers"]
         OPOOL["MemoryPool&lt;Order&gt;<br/>OrderCapacity slots"]
         LPOOL["MemoryPool&lt;Level&gt;<br/>LevelCapacity slots"]
         EVT["event_storage_<br/>Event[EventCapacity]"]
@@ -120,7 +120,7 @@ flowchart TB
 - **Solid arrows** are pointers the book follows at runtime. **Dashed arrows** show where the memory comes from.
 - An `Order` is reachable three ways: through its price level's list (for matching), through `orders_` by ID (for cancel and modify), or through a stop map while it waits to trigger.
 - `parent_level` points back from an order to its level, so a cancel goes ID → `Order` → `Level` in O(1) (guide 5.6).
-- No part of the book calls `malloc` after startup. Orders and levels come from pools, index nodes come from the monotonic buffers, and events go into a preallocated array (guide 3, 10).
+- No part of the book calls `malloc` after startup. Orders and levels come from pools, index nodes come from the recycling buffers, and events go into a preallocated array (guide 3, 10).
 
 ---
 
