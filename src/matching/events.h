@@ -34,6 +34,7 @@ namespace Nexus::matching{
         INVALID_ICEBERG_DISPLAY,
         ORDER_POOL_EXHAUSTED,
         UNKNOWN_SYMBOL,
+        STOP_BOOK_FULL,
     };
 
     enum class EventType: std::uint8_t {

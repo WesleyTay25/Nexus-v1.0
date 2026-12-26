@@ -866,6 +866,7 @@ The trade-off:
   - **The order that caused the trades keeps its priority:**
     - Example: 5 shares rest at 100 and 5 at 101, and a buy stop waits at 100. Someone buys 10 at a limit of 101. They must get **all 10**. If stops were checked after each level, the stop would trigger once the 100 level traded and take the 5 at 101 first, leaving the original buyer with only 5.
     - The incoming order was already being matched when the stop's trigger price was reached. Letting the stop cut in would reward an order that arrived later.
+- Each side holds at most `StopCapacity` waiting stops. The next one is rejected with `STOP_BOOK_FULL`, before it takes a slot in the order pool.
 - On triggering, `activate_stop_order()` converts it: `STOP` becomes `MARKET`, `STOP_LIMIT` becomes `LIMIT`. Then it goes through the normal lifecycle (12.1).
 - **Cascades:** a triggered stop can trade, which changes the last price, which can trigger more stops. The loop fires **one stop at a time**, lets it finish, then looks again until no stop is ready. Because it's a loop and not a function calling itself, a cascade of 60,000 stops uses no extra stack. This is how real markets get stop-loss cascades, where a falling price sets off a chain of sell stops.
 - **A policy choice:** if buy and sell stops are both ready, buy stops go first. That order is a decision, not a market standard. What matters is that it's fixed, so a replay gives the same result (7.2).

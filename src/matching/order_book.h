@@ -356,6 +356,12 @@ namespace Nexus::matching{
                     return ReasonCode::NONPOSITIVE_PRICE;
                 }
 
+                // checked here, before the order takes a pool slot. Each side has its own limit
+                if ((order_type == core::OrderType::STOP || order_type == core::OrderType::STOP_LIMIT) &&
+                    (side == core::Side::BUY ? stop_buys_.size() : stop_sells_.size()) >= StopCapacity) {
+                    return ReasonCode::STOP_BOOK_FULL;
+                }
+
                 if ((order_type == core::OrderType::ICEBERG) && (display_qty == 0 || display_qty > qty)) {
                     return ReasonCode::INVALID_ICEBERG_DISPLAY;
                 }

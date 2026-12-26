@@ -265,13 +265,15 @@ namespace {
         EXPECT_EQ(add(34, BUY, 5, 1).back(), "rested #34 1 @ 5");
     }
 
-    // Guards fix 1.6. Each side holds 16 stops. The 17th buy stop is rejected, the sell side is unaffected
+    // Guards fix 1.6. Each side holds 16 stops. The 17th buy stop is rejected, the sell side is unaffected, and cancelling a stop makes room again
     TEST_F(OrderBookTest, FullStopBookRejects) {
         for (core::OrderId id = 1; id <= 16; ++id) {
             stop(id, BUY, 100, 1);
         }
         EXPECT_EQ(stop(17, BUY, 100, 1), (Lines{"rejected #17 reason 13"}));
         EXPECT_EQ(stop(18, SELL, 100, 1).size(), 1U) << "the sell side has its own room";
+        cancel(3);
+        EXPECT_EQ(stop(19, BUY, 100, 1).size(), 1U) << "a cancelled stop gives its place back";
     }
 
     // Guards fix 1.6. 200'000 orders are added and cancelled one at a time, so the book is always nearly empty and must never run out
