@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <array>
 #include <memory>
 #include <string>
 #include <thread>
@@ -369,12 +370,20 @@ namespace {
         EXPECT_EQ(trades, N);
     }
 
-    // Two orders of 3 billion at one price add up to 6 billion, more than 32 bits can hold
+    // Two orders of 3 billion at one price add up to 6 billion, more than 32 bits can hold (it used to wrap around to 1.7 billion)
+    // The level, the published depth and fill-or-kill must all see the real total
     TEST(OrderBookBigTest, LevelTotalsDoNotOverflow32Bits) {
         auto book = std::make_unique<Book>(core::make_symbol("TEST"));
         book->add_order(1, SELL, 100, 3'000'000'000U, OrderType::LIMIT, 1, 1);
         book->add_order(2, SELL, 100, 3'000'000'000U, OrderType::LIMIT, 1, 1);
         EXPECT_EQ(book->best_ask()->total_quantity, 6'000'000'000ULL);
+
+        std::array<matching::PriceLevelView, 1> depth{};
+        ASSERT_EQ(book->copy_levels(SELL, depth), 1U);
+        EXPECT_EQ(depth[0].quantity, 6'000'000'000ULL);
+
+        book->add_order(3, BUY, 100, 2'000'000'000U, OrderType::FOK, 1, 1); // was rejected, 2 billion is more than 1.7
+        EXPECT_EQ(book->best_ask()->total_quantity, 4'000'000'000ULL);
     }
 
 } // namespace

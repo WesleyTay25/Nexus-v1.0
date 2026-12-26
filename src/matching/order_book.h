@@ -33,7 +33,7 @@ namespace Nexus::matching{
 
     struct PriceLevelView {
         core::Price price{0};
-        core::Quantity quantity{0};
+        std::uint64_t quantity{0}; // sum of many orders, so wider than one order's quantity
     };
 
     static_assert(std::is_trivially_copyable_v<PriceLevelView>);

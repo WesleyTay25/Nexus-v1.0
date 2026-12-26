@@ -7,7 +7,7 @@ namespace Nexus::matching{
 
     struct alignas(64) Level{
         core::Price price{0};
-        core::Quantity total_quantity{0}; // visible quantity only, this is what the market sees
+        std::uint64_t total_quantity{0}; // visible quantity only, this is what the market sees. 64 bit because many 32 bit orders can add up to more than 32 bits
         std::uint32_t order_count{0};
         Order *head{nullptr};
         Order *tail{nullptr};

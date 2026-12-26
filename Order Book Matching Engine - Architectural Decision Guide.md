@@ -501,7 +501,7 @@ Level* parent_level{nullptr};
 ```cpp
 struct alignas(64) Level {
     core::Price price;
-    core::Quantity total_quantity;
+    std::uint64_t total_quantity;
     std::uint32_t order_count;
     Order* head;  // oldest, matches first
     Order* tail;  // newest, joins here
@@ -759,7 +759,7 @@ order = std::construct_at(order, Order{ .id = order_id, .side = side, ... });
 std::uint64_t available = 0;   // the sum is 64-bit, although Quantity is 32-bit
 return static_cast<core::Quantity>(std::min<std::uint64_t>(available, max_quantity));
 ```
-- Each level's quantity fits in 32 bits, but the **sum of many levels** may not. Unsigned overflow wraps silently, so a very deep book could look almost empty.
+- One order's quantity fits in 32 bits, but the **sum of many orders** may not. Unsigned overflow wraps silently, so a very deep book could look almost empty. That is why the totals on each level (`total_quantity`, `hidden_quantity`) and in `PriceLevelView` are 64-bit too.
 - Adding in 64 bits and then **clamping** to the 32-bit maximum avoids that. Clamping is safe here because no single order can ask for more than that maximum.
 - **Hidden iceberg quantity counts:** each level adds `total_quantity + hidden_quantity`. Matching refills an iceberg and keeps trading with it, so a fill-or-kill that needs the hidden part really can fill.
 - ⚠ **This leaks a little:** a fill-or-kill that fills for more than the visible size shows that an iceberg is there. Any order large enough reveals the same thing by trading.
