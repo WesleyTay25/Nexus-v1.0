@@ -44,8 +44,8 @@ namespace Nexus::bench{
         std::string scenario;
     };
 
-    // Shows how the time grows with the size. "size x" and "time x" compare with the first row whose size isn't 0:
-    // if both grow equally the cost per item stays the same, if time x is far ahead the engine gets slower per item
+    // Shows how the time grows with the size. The last two columns, "size" and "time", compare with the first row whose size isn't 0:
+    // if both grow equally the cost per item stays the same, if time is far ahead the engine gets slower per item
     // `each` adds a column with the time per item, leave it empty when that has no meaning
     // Rows that weren't measured are left out, and so is the whole table if nothing is left
     [[nodiscard]] inline std::string table(const std::string &title, const std::string &unit, const std::string &each, const std::vector<Row> &rows, const Headlines &results){

@@ -292,12 +292,12 @@ namespace {
         const std::vector<Row> rows{{0, "a"}, {100, "b"}, {1'000, "c"}};
         EXPECT_EQ(table("TITLE", "levels", "per level", {{1, "b"}, {10, "c"}}, {{"b", {.ns = 40}}, {"c", {.ns = 1'700}}}),
             "TITLE\n"
-            "          levels            time       per level   size   time x\n"
+            "          levels            time       per level     size     time\n"
             "               1         40.0 ns         40.0 ns     1.0x     1.0x\n"
             "              10      1,700.0 ns        170.0 ns    10.0x    42.5x\n\n");
         EXPECT_EQ(table("TITLE", "old prices", "", rows, {{"a", {.ns = 40}}, {"c", {.ns = 1'700}}}),
             "TITLE\n"
-            "      old prices            time                   size   time x\n"
+            "      old prices            time                     size     time\n"
             "               0         40.0 ns                        -        -\n"
             "           1,000      1,700.0 ns                        -        -\n\n");
         EXPECT_EQ(table("TITLE", "old prices", "", rows, {}), "");
