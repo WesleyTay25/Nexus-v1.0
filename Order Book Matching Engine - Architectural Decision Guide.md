@@ -653,7 +653,7 @@ struct OrderRecord { Order* order; core::OrderStatus last_status; };
 ### 10.2 Fail instead of falling back to the heap
 - The standard library's resources ask an **upstream** for more memory when they run out, and the default upstream is the global heap.
 - `RecyclingBuffer` has no upstream. When it runs out it prints a message and **aborts**, so exhaustion is loud instead of becoming hidden heap allocations and latency spikes.
-- The capacities are checked before anything is inserted, so for orders and stops this should never happen. Price levels are the exception (10.3).
+- The capacities are checked before anything is inserted, so this should never happen.
 
 ### 10.3 Freed memory is reused
 The first version used `std::pmr::monotonic_buffer_resource`:
@@ -675,7 +675,7 @@ With the default sizes, the monotonic version ran out after 174,762 stops on one
 - Nodes are packed at their exact size. Rounding them up to 64 bytes was simpler, but fewer nodes fit in the cache: replacing a random order in a book of 300,000 took 380 ns instead of 253 ns.
 - It can't be cut into nodes up front, because the hash table also needs one large **bucket array** from the same buffer. The cursor hands that out first, then cuts nodes after it.
 - An old bucket array is too big to be a node and is never reused. `reserve()` makes sure there is only ever one (10.5).
-- ⚠ **Known limit:** empty price levels stay in the map (12.5), so their nodes are never freed. A side still runs out after about 26,000 **different** prices.
+- Empty price levels are erased from the map (12.5), so their nodes are reused too. What counts is how many prices are in use **at once**, not how many were ever used.
 
 ### 10.4 Sizing the buffers
 The code budgets **128 bytes per node**. Measured on this Mac:
@@ -816,8 +816,7 @@ match()                     → is the best opposite price even reachable?
 - **Price priority** comes from the map's sort order (9.1): the walk starts at `begin()`, the best price.
 - **Time priority** comes from the level's FIFO list (6.1): within a price, the head trades first.
 - The walk stops as soon as `is_marketable()` says no: a buy only trades at asks **at or below** its limit, a sell only at bids **at or above** its limit. A `MARKET` order is marketable at any price.
-- Empty levels have a `nullptr` value in the map and are skipped (12.5).
-- **The loop asks the map for the level before every trade** instead of keeping a `Level*`. Filling the last order frees its level, so a kept pointer would point at a slot that's already back in the pool (3.12).
+- **The loop starts from `begin()` again for every trade** instead of keeping an iterator or a `Level*`. Filling the last order erases its level (12.5), so a kept iterator would be invalid, and a kept pointer would point at a slot that's already back in the pool (3.12). `begin()` is O(1), so asking again costs almost nothing.
 
 ### 12.3 The resting order sets the trade price
 ```cpp
@@ -836,26 +835,28 @@ When an iceberg's visible slice is used up but hidden quantity remains, `repleni
 
 Why the back of the queue: each refresh behaves like a brand-new order of that size. If icebergs kept their place, a huge hidden order would sit permanently at the front of the queue, and other traders who showed their full size would never get filled first. Hiding size is allowed, but it **costs priority**.
 
-### 12.5 Empty price levels stay in the map
-When the last order leaves a level, `deactivate_level()`:
-- returns the `Level` object to the **level pool** (3.5),
-- sets the map entry for that price to `nullptr`, but **keeps the key**.
+### 12.5 Empty price levels are erased
+When the last order leaves a level, `erase_level()`:
+- erases the price from the map,
+- returns the `Level` object to the **level pool** (3.5).
 
-When an order arrives at that price again, `find_or_create_level_impl()` finds the key, allocates a fresh `Level` from the pool and stores it in the existing entry.
+So the map only holds prices that have orders, and its first entry is always the best price.
 
-Why keep the key:
+**This used to be different.** Empty levels stayed in the map with a `nullptr` value:
 - It started as a way to save memory: the first version used a monotonic buffer, which never reused a freed node. `RecyclingBuffer` (10.3) removed that reason.
-- Iterators stay valid: setting a value to `nullptr` doesn't change the tree, while erasing during a walk would.
+- Iterators stayed valid while matching, because the tree never changed.
+- The price was speed. Every search for the best price had to skip the empty entries one by one, so the book got slower as the market moved. A side also ran out of room after about 26,000 different prices.
 
-The trade-off:
-- Every walk has to **skip** the `nullptr` entries (`if (level == nullptr) continue;`).
-- The map keeps one node for every **distinct price ever used** in the session, so a volatile day leaves more empty entries to skip.
-- ⚠ **Known limit, kept on purpose for now.** Finding the next best price gets slower as empty entries build up, and a side runs out after about 26,000 different prices. The first benchmark measures this, then the levels get erased.
+[Experiment 1](experiments/01-empty-price-levels.md) measured that slowdown and led to this change.
+
+The trade-off now:
+- A price that keeps emptying and filling again is erased and inserted every time, instead of its entry being reused.
+- Erasing makes iterators to that entry invalid, so the matching loop can't hold on to one (12.2).
 
 ### 12.6 Keeping the best price current
 - **On insert:** `insert_order()` compares the new level with the cached best and replaces it if it's better. That's O(1).
-- **When a level empties:** `retire_order()` notes whether the emptied level **was** the best. Only then does `refresh_best_level()` scan the map for the first non-empty entry.
-- **During matching:** passive orders are retired with `refresh_best = false`, and the best level is refreshed **once, after the whole sweep** (`match_against_levels()`). Refreshing after every fill, or even after every level, would rescan the map from the top each time. Every level the sweep emptied is still in the map as a `nullptr` entry (12.5), so a sweep through n levels would cost O(n²). One refresh at the end costs O(n).
+- **When a level empties:** `retire_order()` notes whether the emptied level **was** the best. Only then does `refresh_best_level()` take the first entry of the map, which is always the best price. That's O(1).
+- **During matching:** passive orders are retired with `refresh_best = false`, and the best level is refreshed **once, after the whole sweep** (`match_against_levels()`). Nothing reads the cached best price during the sweep, so refreshing it earlier would be wasted work.
 
 ### 12.7 Stop orders: parked until the price reaches them
 - A stop order doesn't rest at a price level, because it isn't live yet. `park_stop_order()` stores it in `stop_buys_` or `stop_sells_`, keyed by trigger price (9.3).
@@ -888,7 +889,7 @@ emit OrderCancelled ──→ retire_order(CANCELLED)
 ```
 `retire_order()` is the single exit path for every order, whether filled or cancelled:
 1. remove it from its price level, or from the stop map if it was a parked stop,
-2. deactivate the level if it's now empty (12.5),
+2. erase the level if it's now empty (12.5),
 3. record the final status in `orders_` with a `nullptr` order pointer, so the ID stays known (9.5),
 4. return the slot to the order pool,
 5. refresh the best price if the best level just disappeared (12.6).

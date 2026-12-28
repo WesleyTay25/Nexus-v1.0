@@ -53,7 +53,7 @@ namespace Nexus::bench{
     // ------------------ SCENARIOS ------------------------------
 
     // Experiment 1. The market has fallen through `old_prices` prices, which are all empty now. Add an order at the best price and cancel it again
-    // Stays below the 26,666 prices per side where the engine aborts
+    // Stays below 26,666 prices per side: versions before experiment 1 abort there, and we want to compare with them
     inline Workload make_drift(std::size_t old_prices){
         WorkloadBuilder builder("drift-" + std::to_string(old_prices), "add + cancel", 2);
         add_background_bids(builder, 1);
@@ -82,7 +82,7 @@ namespace Nexus::bench{
     }
 
     // Experiment 1, the other side of the story. The best bid walks up and down over the same 5 prices
-    // Today an empty level's map entry is simply used again. Erasing it means deleting and inserting it every time, so this could get slower
+    // Every move empties one level and fills another, so its map entry is erased and inserted each time. Before experiment 1 the entry stayed and was used again
     // moving = false sends the same messages with the price standing still. That is the baseline: the only difference is the movement
     inline Workload make_bounce(bool moving){
         WorkloadBuilder builder(moving ? "bounce-5" : "bounce-1", "add + cancel", 2);

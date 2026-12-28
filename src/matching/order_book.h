@@ -55,7 +55,6 @@ namespace Nexus::matching{
         // Each map takes its memory from its own RecyclingBuffer instead of the global heap (PMR lets a container use memory we supply)
         // We want to calculate the amount of memory that should be predetermined for each map
         // Freed nodes are reused, so this has to cover what is in a map at once, not everything ever added
-        // Exception: empty price levels stay in bids_ and asks_, so those two still run out after about 2.6 * LevelCapacity different prices
         // All the maps we have are node based with each node containing around 64 bytes (key, value, 3 pointers)
         // We round it up to 128 bytes for each node as buffer for allocator's own chunk of bookkeeping and alignment rounding and other differences
 
@@ -259,7 +258,6 @@ namespace Nexus::matching{
                 std::size_t count = 0;
                 for (const auto &[price, level] : levels) {
                     if (count == out.size()) { break; }
-                    if (level == nullptr) { continue; }
                     out[count++] = {.price = price, .quantity = level->total_quantity};
                 }
                 return count;
@@ -302,14 +300,12 @@ namespace Nexus::matching{
             std::uint64_t available = 0;
             if (side == core::Side::BUY) {
                 for (const auto &[price, level] : asks_){
-                    if (level == nullptr) { continue; }
                     if (price > limit_price){ break; }
                     available += level->total_quantity + level->hidden_quantity;
                 }
             }
             else {
                 for (const auto &[price, level] : bids_){
-                    if (level == nullptr) { continue; }
                     if (price < limit_price){ break; }
                     available += level->total_quantity + level->hidden_quantity;
                 } 
@@ -401,20 +397,17 @@ namespace Nexus::matching{
 
         void refresh_best_level(core::Side side) noexcept { // we have update next best price level after a trade
             if (side == core::Side::BUY){
-                best_bid_ = first_active_level(bids_);
+                best_bid_ = first_level(bids_);
             }
             else {
-                best_ask_ = first_active_level(asks_);
+                best_ask_ = first_level(asks_);
             }
         }
 
+        // The maps are sorted best price first and never hold an empty level, so the best level is always the first entry: O(1)
         template<typename LevelMap>
-        [[nodiscard]] static Level * first_active_level(const LevelMap &levels) noexcept { // finds best price level
-            for (const auto &[price, level] : levels){
-                (void)price; // price may not exist -> we tell compiler not to worry
-                if (level != nullptr) { return level; }
-            }
-            return nullptr;
+        [[nodiscard]] static Level *first_level(const LevelMap &levels) noexcept {
+            return levels.empty() ? nullptr : levels.begin()->second;
         }
 
         // returns false if the order needs a new price level but all LevelCapacity levels are in use. The book is then unchanged
@@ -450,16 +443,10 @@ namespace Nexus::matching{
         [[nodiscard]] Level *find_or_create_level_impl(LevelMap &levels, core::Price price){
             const auto level_it = levels.find(price);
             if (level_it != levels.end()){ // found a price level of matching price
-                if(level_it->second != nullptr){ // price level has actual contents then just return the pointer to the price level
-                    return level_it->second;
-                }
-
-                Level *recycled_level = allocate_level(price); // in this case, the price level has been deactivated so we activate again
-                level_it->second = recycled_level;
-                return recycled_level;
+                return level_it->second;
             }
 
-            // price level not in level pool at all, we create a new price 
+            // nobody is resting at this price, we create a new price level
             Level *level = allocate_level(price);
             if (level == nullptr ){
                 return nullptr;
@@ -512,7 +499,7 @@ namespace Nexus::matching{
                 level->remove_order(&order);
                 if (level->is_empty()){ // if price level is gone, we have removed the best price level which prompts us to update the second best price level
                     removed_best_level = order.side == core::Side::BUY ? best_bid_ == level : best_ask_ == level;
-                    deactivate_level(order.side, level->price, level);
+                    erase_level(order.side, level);
                 }
             } else if (order.is_stop_order()){ // if order is a stop order, we have to remove it from the stop orders map
                 erase_stop_reference(order);
@@ -526,17 +513,13 @@ namespace Nexus::matching{
             }
         }
 
-        void deactivate_level(core::Side side, core::Price price, Level *level) noexcept {
+        // The last order has left: take the price out of the map and give the level back to the pool
+        // Any iterator to this map entry is invalid afterwards
+        void erase_level(core::Side side, Level *level) noexcept {
             if (side == core::Side::BUY){
-                auto level_it = bids_.find(price);
-                if (level_it != bids_.end()){
-                    level_it->second = nullptr;
-                }
+                bids_.erase(level->price);
             } else {
-                auto level_it = asks_.find(price);
-                if (level_it != asks_.end()){
-                    level_it->second = nullptr;
-                }
+                asks_.erase(level->price);
             }
             level_pool_.deallocate(level);
         }
@@ -621,20 +604,18 @@ namespace Nexus::matching{
 
         template <typename LevelMap>
         void match_against_levels(Order &aggressor, LevelMap &levels, core::Side resting_side, core::TimeStamp event_timestamp, core::Price &last_fill_price){
-            for (auto level_it = levels.begin(); level_it != levels.end() && aggressor.quantity > 0; ++level_it){ // levels are already sorted to appropriate context
-                if (level_it->second == nullptr) { continue; }
-                if (!is_marketable(aggressor, level_it->first)) { break;} // if aggressor is unable to trade the best price level, quit loop
+            // Filling the last order of a level erases it from the map, so an iterator or Level pointer kept from the last trade could be invalid
+            // We start from the first entry again for every trade instead. That is always the best price left, and begin() is O(1)
+            while (aggressor.quantity > 0 && !levels.empty()){
+                const auto best = levels.begin(); // levels are already sorted to appropriate context
+                if (!is_marketable(aggressor, best->first)) { break; } // if aggressor is unable to trade the best price level, quit loop
 
-                // each price level has a FIFO queue, keep trading with its oldest order
-                // filling the last order also frees the level and sets the map entry to nullptr, so we check the map every time instead of holding on to a Level pointer
-                while (aggressor.quantity > 0 && level_it->second != nullptr){
-                    Order &passive = *level_it->second->front();
-                    const core::Quantity trade_quantity = std::min(aggressor.quantity, passive.display_quantity); // never 0, an iceberg is refilled as soon as its visible part runs out
-                    execute_trade_slice(aggressor, passive, trade_quantity, event_timestamp, last_fill_price); // execute trade now
-                }
+                Order &passive = *best->second->front(); // each price level has a FIFO queue, trade with its oldest order
+                const core::Quantity trade_quantity = std::min(aggressor.quantity, passive.display_quantity); // never 0, an iceberg is refilled as soon as its visible part runs out
+                execute_trade_slice(aggressor, passive, trade_quantity, event_timestamp, last_fill_price); // execute trade now
             }
 
-            // runs once, after the whole sweep: doing this per level rescans the map after every level (very slow on big sweeps)
+            // once after the whole sweep is enough, nothing reads the best level while we are matching
             refresh_best_level(resting_side);
         }
         

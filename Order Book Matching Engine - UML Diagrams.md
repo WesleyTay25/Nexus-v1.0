@@ -195,7 +195,7 @@ flowchart TD
 
     subgraph MATCHING["match()"]
         MATCH{"best opposite level<br/>marketable?"}
-        MATCH -- "yes" --> LEVEL["next level, best → worst<br/>(skip nullptr levels)"]
+        MATCH -- "yes" --> LEVEL["best level left<br/>(first entry in the map)"]
         LEVEL --> FIFO{"aggressor has qty<br/>and level not empty?"}
         FIFO -- "yes: oldest order" --> TRADE["execute_trade_slice()<br/>trade at passive price<br/>emit Trade + passive fill"]
         TRADE --> PDONE{"passive fully filled?"}

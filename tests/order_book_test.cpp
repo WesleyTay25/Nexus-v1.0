@@ -283,7 +283,7 @@ namespace {
         EXPECT_EQ(stop(19, BUY, 100, 1).size(), 1U) << "a cancelled stop gives its place back";
     }
 
-    // STILL FAILS: empty price levels stay in the map, so 5'000 different prices run out of room. Waits for the price level fix, after the first benchmark
+    // Guards experiment 1 (erasing empty price levels): 5'000 different prices used to run out of room, because empty ones stayed in the map
     // 200'000 orders are added and cancelled one at a time, so the book is always nearly empty and must never run out
     // Part 1 crashed here because IDs, prices and stops were never given back
     TEST_F(OrderBookTest, RunsForeverWithBoundedMemory) {
@@ -298,6 +298,39 @@ namespace {
         }
         EXPECT_EQ(book->live_orders(), 0U);
         EXPECT_EQ(book->live_levels(), 0U);
+    }
+
+    // Guards experiment 1. The same for levels emptied by trades instead of cancels: 5'000 different prices on each side, one trade at each
+    TEST_F(OrderBookTest, TradingThroughManyPricesNeverRunsOut) {
+        core::OrderId id = 0;
+        for (core::Price price = 1; price <= 5'000; ++price) {
+            for (const Side resting : {BUY, SELL}) {
+                const Side incoming = resting == BUY ? SELL : BUY;
+                add(++id, resting, price, 1);
+                ASSERT_EQ(trades(add(++id, incoming, price, 1)).size(), 1U) << "price " << price;
+            }
+        }
+        EXPECT_EQ(book->live_levels(), 0U);
+        EXPECT_EQ(book->best_bid(), nullptr);
+        EXPECT_EQ(book->best_ask(), nullptr);
+    }
+
+    // Guards experiment 1. One order empties two levels and stops halfway through the third, while those levels are being erased from the map
+    // The third level becomes the best ask, and an erased price can be used again
+    TEST_F(OrderBookTest, SweepErasesLevelsAndTheirPricesWorkAgain) {
+        add(1, SELL, 100, 5);
+        add(2, SELL, 100, 5);
+        add(3, SELL, 101, 5);
+        add(4, SELL, 102, 5);
+        EXPECT_EQ(trades(add(5, BUY, 102, 17)).size(), 4U);
+        EXPECT_EQ(book->live_levels(), 1U);
+        ASSERT_NE(book->best_ask(), nullptr);
+        EXPECT_EQ(book->best_ask()->price, 102);
+        EXPECT_EQ(book->best_ask()->total_quantity, 3U);
+
+        EXPECT_EQ(add(6, SELL, 100, 7).back(), "rested #6 7 @ 100");
+        EXPECT_EQ(book->best_ask()->price, 100);
+        EXPECT_EQ(book->best_ask()->total_quantity, 7U) << "a fresh level, nothing left over from the old one";
     }
 
     // Guards fix 1.6. Same idea with only 20 different prices: order IDs and stops never run out
