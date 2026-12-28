@@ -236,7 +236,7 @@ namespace{
             static_cast<double>(machine.noise.longest_gap) * ns / 1'000, machine.noise.lost_share * 100);
 
         std::printf("TYPICAL COST: whole blocks timed together. Middle of %d rounds, and %s\n\n", rounds,
-            rounds >= 6 ? "the 95% range for this run (separate runs can differ by more, see EXPERIMENTS.md)" : "the lowest and highest round");
+            rounds >= 6 ? "the 95% range for this run (separate runs can differ by more)" : "the lowest and highest round");
         std::printf("  %-17s %11s  %-13s %12s   %s\n", "scenario", "live orders", "one operation", "ns", rounds >= 6 ? "95% range" : "lowest - highest");
         for (const Result &result : results){
             std::printf("  %-17s %11zu  %-13s %12s   %s - %s\n", result.workload->name.c_str(), result.workload->live_orders, result.workload->operation.c_str(),
