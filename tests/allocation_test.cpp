@@ -5,8 +5,12 @@
 #include <cstdlib>
 #include <memory>
 #include <new>
+#include <utility>
 #include <vector>
 
+#include "core/spsc_queue.h"
+#include "pipeline/aggregator.h"
+#include "pipeline/dispatcher.h"
 #include "support/reference_book.h"
 #include "support/rng.h"
 
@@ -61,6 +65,44 @@ namespace Nexus {
             }
             EXPECT_EQ(g_allocations.load() - before, 0U);
             EXPECT_GT(events, messages.size());
+        }
+
+        // Counts heap allocations while the dispatcher and the aggregator are created and pass on 100'000 orders. There must be none
+        // The queues and the router are made beforehand, at startup. There is no worker yet, so the test answers every order with one event
+        TEST(AllocationTest, DispatcherAndAggregatorNeverTouchTheHeap) {
+            using InboundQueue = core::SPSCQueue<pipeline::InboundMessage, 1'024>;
+            using OutboundQueue = core::SPSCQueue<pipeline::OutboundMessage, 1'024>;
+            struct Counter { // the aggregator's output: only counts
+                std::uint64_t events{0};
+                std::uint64_t orders{0};
+                void event(const pipeline::OutboundMessage &, core::SequenceNumber) { ++events; }
+                void order_done(const pipeline::OutboundMessage &) { ++orders; }
+            };
+
+            const std::vector<core::Symbol> symbols{core::make_symbol("AAPL"), core::make_symbol("MSFT")};
+            const std::unique_ptr<InboundQueue> in[2]{std::make_unique<InboundQueue>(), std::make_unique<InboundQueue>()};
+            const std::unique_ptr<OutboundQueue> out[2]{std::make_unique<OutboundQueue>(), std::make_unique<OutboundQueue>()};
+            pipeline::SymbolRouter router(symbols, 2);
+            Counter counter;
+
+            const std::uint64_t before = g_allocations.load();
+            pipeline::Dispatcher<InboundQueue> dispatcher(std::move(router), {in[0].get(), in[1].get()});
+            for (core::OrderId id = 1; id <= 100'000; id += 1'000) {
+                // 1'000 orders at a time, so everything fits in the queues and one thread is enough
+                for (core::OrderId i = 0; i < 1'000; ++i) { dispatcher.dispatch({.symbol = symbols[i % 2], .order_id = id + i}, 0); }
+                for (std::size_t worker = 0; worker < 2; ++worker) {
+                    pipeline::InboundMessage message;
+                    while (in[worker]->pop(message)) {
+                        out[worker]->push({.message_number = message.message_number, .kind = pipeline::OutboundKind::LAST_EVENT});
+                    }
+                    out[worker]->push({.kind = pipeline::OutboundKind::WORKER_FINISHED});
+                }
+                pipeline::Aggregator<OutboundQueue, Counter> aggregator({out[0].get(), out[1].get()}, counter);
+                aggregator.run();
+            }
+            EXPECT_EQ(g_allocations.load() - before, 0U);
+            EXPECT_EQ(counter.events, 100'000U);
+            EXPECT_EQ(counter.orders, 100'000U);
         }
 
     } // namespace
