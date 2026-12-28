@@ -121,8 +121,6 @@ Erasing an entry also makes any iterator pointing to it invalid. The matching lo
 | Keep the empty levels and clean them up now and then | Most messages would be fast, but the one that triggers the cleanup would pause. That makes the slowest cases worse. |
 | Replace the map with an array that has one slot per price | Could be faster still, but it needs a fixed price range and is a much larger change. It would also be harder to tell which part of the change helped. |
 
-**What this could make slower:** a price that keeps emptying and filling up again. Before the change, its map entry was reused. Now it is erased and inserted every time. `bounce-5` measures exactly this.
-
 **What I expected before measuring:**
 - Every `drift` row close to `drift-0`, about 39 ns
 - The cost per stop in `cascade` no longer growing with the length of the chain
