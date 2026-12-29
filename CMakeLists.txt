@@ -130,6 +130,7 @@ if(NEXUS_BUILD_TESTS)
         tests/fuzz_test.cpp
         tests/bench_test.cpp
         tests/pipeline_test.cpp
+        tests/full_pipeline_test.cpp
     )
     target_link_libraries(unit_tests PRIVATE Nexus_project GTest::gtest_main)
     gtest_discover_tests(unit_tests) # ctest runs each test in its own process, so one crash doesn't hide the rest

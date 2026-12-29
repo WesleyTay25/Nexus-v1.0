@@ -11,6 +11,7 @@
 #include "core/spsc_queue.h"
 #include "pipeline/aggregator.h"
 #include "pipeline/dispatcher.h"
+#include "pipeline/pipeline.h"
 #include "pipeline/worker.h"
 #include "support/reference_book.h"
 #include "support/rng.h"
@@ -28,8 +29,19 @@ void *operator new(std::size_t size) {
     }
     std::abort();
 }
+// used for types that need a whole cache line to themselves, such as the queues
+void *operator new(std::size_t size, std::align_val_t alignment) {
+    g_allocations.fetch_add(1, std::memory_order_relaxed);
+    void *p = nullptr;
+    if (posix_memalign(&p, static_cast<std::size_t>(alignment), size) == 0) {
+        return p;
+    }
+    std::abort();
+}
 void operator delete(void *p) noexcept { std::free(p); }
 void operator delete(void *p, std::size_t) noexcept { std::free(p); }
+void operator delete(void *p, std::align_val_t) noexcept { std::free(p); }
+void operator delete(void *p, std::size_t, std::align_val_t) noexcept { std::free(p); }
 
 namespace Nexus {
     namespace {
@@ -136,6 +148,33 @@ namespace Nexus {
             }
             EXPECT_EQ(g_allocations.load() - before, 0U);
             EXPECT_EQ(trades, 50'000U);
+        }
+
+        // The complete pipeline on real threads. Creating it allocates, but sending 100'000 orders through and stopping it must not
+        TEST(AllocationTest, RunningPipelineNeverTouchesTheHeap) {
+            struct Counter { // the pipeline's output: only counts
+                std::uint64_t events{0};
+                std::uint64_t orders{0};
+                void event(const pipeline::OutboundMessage &, core::SequenceNumber) { ++events; }
+                void order_done(const pipeline::OutboundMessage &) { ++orders; }
+            };
+            using Engine = matching::MatchingEngine<8'192, 512, 65'536, 8'192, 1'024>;
+
+            const std::vector<core::Symbol> symbols{core::make_symbol("AAPL"), core::make_symbol("MSFT")};
+            Counter counter;
+            const std::uint64_t at_start = g_allocations.load();
+            pipeline::Pipeline<Engine, Counter> pipeline(symbols, 1, counter);
+
+            const std::uint64_t before = g_allocations.load();
+            EXPECT_GT(before, at_start); // shows that the counter works
+            // orders come in pairs per symbol: a sell that rests, then a buy that trades with it
+            for (core::OrderId id = 1; id <= 100'000; ++id) {
+                pipeline.dispatch({.symbol = symbols[id / 2 % 2], .order_id = id, .side = id % 2 == 0 ? core::Side::SELL : core::Side::BUY, .price = 100, .quantity = 5}, 0);
+            }
+            pipeline.stop();
+            EXPECT_EQ(g_allocations.load() - before, 0U);
+            EXPECT_EQ(counter.orders, 100'000U);
+            EXPECT_GT(counter.events, 200'000U);
         }
 
     } // namespace
