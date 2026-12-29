@@ -1,7 +1,8 @@
-// The dispatcher and the aggregator, each tested on its own. There is no worker yet, so the tests play its part
+// The dispatcher, the worker and the aggregator, each tested on its own. The tests play the part of the other stages
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -10,10 +11,15 @@
 #include <vector>
 
 #include "core/spsc_queue.h"
+#include "matching/event_text.h"
+#include "matching/matching_engine.h"
 #include "pipeline/aggregator.h"
 #include "pipeline/dispatcher.h"
 #include "pipeline/message.h"
 #include "pipeline/symbol_router.h"
+#include "pipeline/worker.h"
+#include "support/reference_book.h"
+#include "support/rng.h"
 
 using namespace Nexus;
 using pipeline::InboundMessage;
@@ -122,6 +128,127 @@ namespace {
         EXPECT_EQ(received, ORDERS);
         EXPECT_EQ(mistakes, 0U);
         EXPECT_GT(dispatcher.full_queue_waits(), 0U);
+    }
+
+    // ------------------ WORKER ------------------------------
+
+    using Engine = matching::MatchingEngine<8'192, 512, 65'536, 8'192, 8'192>;
+
+    // One outbound message as text: "message number @ due time symbol kind: event"
+    std::string to_text(const OutboundMessage &message) {
+        if (message.kind == OutboundKind::WORKER_FINISHED) { return "finished"; }
+        const std::string start = std::to_string(message.message_number) + " @ " + std::to_string(message.due_time) + " " + std::string(core::symbol_view(message.symbol));
+        switch (message.kind) {
+            case OutboundKind::EVENT: return start + " more: " + matching::to_string(message.event);
+            case OutboundKind::LAST_EVENT: return start + " last: " + matching::to_string(message.event);
+            default: return start + " no events";
+        }
+    }
+
+    // Four orders, one of each case: some events, no events (a modify that changes nothing), a trade, and an unknown symbol
+    // Only the final event of an order is marked as last, and every message carries the number, due time and symbol of its order
+    TEST(WorkerTest, MarksTheLastEventOfEveryOrder) {
+        auto engine = std::make_unique<Engine>();
+        engine->prepare_symbol({&AAPL, 1});
+        auto in = std::make_unique<InboundQueue>();
+        auto out = std::make_unique<OutboundQueue>();
+
+        in->push({.order = {.symbol = AAPL, .order_id = 1, .side = core::Side::SELL, .price = 100, .quantity = 5}, .message_number = 1, .due_time = 10});
+        in->push({.order = {.action = matching::RequestAction::MODIFY, .symbol = AAPL, .order_id = 1, .price = 100, .quantity = 5}, .message_number = 4, .due_time = 20});
+        in->push({.order = {.symbol = AAPL, .order_id = 2, .side = core::Side::BUY, .price = 100, .quantity = 5}, .message_number = 6, .due_time = 30});
+        in->push({.order = {.symbol = MSFT, .order_id = 3, .price = 100, .quantity = 5}, .message_number = 7, .due_time = 40});
+        in->push({.stop = true});
+
+        pipeline::Worker<Engine, InboundQueue, OutboundQueue> worker(*engine, *in, *out);
+        worker.run(); // returns by itself, because of the stop message
+
+        std::vector<std::string> lines;
+        OutboundMessage message;
+        while (out->pop(message)) { lines.push_back(to_text(message)); }
+        EXPECT_EQ(lines, (std::vector<std::string>{
+            "1 @ 10 AAPL more: accepted #1 quantity 5 @ 100 type 0",
+            "1 @ 10 AAPL last: rested #1 5 @ 100",
+            "4 @ 20 AAPL no events",
+            "6 @ 30 AAPL more: accepted #2 quantity 5 @ 100 type 0",
+            "6 @ 30 AAPL more: trade buy #2 sell #1 5 @ 100 match 1",
+            "6 @ 30 AAPL more: filled #1 5 @ 100",
+            "6 @ 30 AAPL last: filled #2 5 @ 100",
+            "7 @ 40 MSFT last: rejected #3 reason 12",
+            "finished",
+        }));
+        EXPECT_EQ(worker.full_queue_waits(), 0U);
+    }
+
+    // 20'000 random orders of every type, with only 2 slots in both queues, so the worker is constantly waiting for the test or the other way round
+    // What comes out must be exactly what the simple reference book says: same events, same order, nothing lost or repeated
+    TEST(WorkerTest, MatchesTheReferenceBookWithTinyQueues) {
+        using TinyInbound = core::SPSCQueue<InboundMessage, 2>;
+        using TinyOutbound = core::SPSCQueue<OutboundMessage, 2>;
+        constexpr std::uint64_t ORDERS = 20'000;
+
+        support::Rng rng(1);
+        std::vector<matching::InboundOrder> orders(ORDERS);
+        for (std::uint64_t i = 0; i < ORDERS; ++i) {
+            auto &o = orders[i];
+            o = {.symbol = AAPL,
+                .order_id = i + 1,
+                .side = rng.percent(50) ? core::Side::BUY : core::Side::SELL,
+                .price = static_cast<core::Price>(rng.between(90, 110)),
+                .quantity = static_cast<core::Quantity>(rng.between(1, 40)),
+                .order_type = static_cast<core::OrderType>(rng.below(9)),
+                .trigger_price = static_cast<core::Price>(rng.between(90, 110)),
+                .display_quantity = 1};
+            if (rng.percent(40)) { // cancel or modify one of the last 60 orders
+                o.action = rng.percent(50) ? matching::RequestAction::CANCEL : matching::RequestAction::MODIFY;
+                o.order_id = i + 1 - rng.below(std::min<std::uint64_t>(i + 1, 60));
+            }
+        }
+
+        auto engine = std::make_unique<Engine>();
+        engine->prepare_symbol({&AAPL, 1});
+        auto in = std::make_unique<TinyInbound>();
+        auto out = std::make_unique<TinyOutbound>();
+        pipeline::Worker<Engine, TinyInbound, TinyOutbound> worker(*engine, *in, *out);
+
+        std::thread worker_thread([&] { worker.run(); });
+        std::thread sender([&] {
+            for (std::uint64_t i = 0; i < ORDERS; ++i) {
+                while (!in->push({.order = orders[i], .message_number = i + 1, .due_time = i * 10})) {}
+            }
+            while (!in->push({.stop = true})) {}
+        });
+
+        // the test is the aggregator: collect everything first, compare afterwards
+        std::vector<OutboundMessage> received;
+        do {
+            OutboundMessage message;
+            while (!out->pop(message)) {}
+            received.push_back(message);
+        } while (received.back().kind != OutboundKind::WORKER_FINISHED);
+        sender.join();
+        worker_thread.join();
+
+        support::ReferenceBook reference(AAPL);
+        std::size_t at = 0; // the next received message to look at
+        for (std::uint64_t i = 0; i < ORDERS; ++i) {
+            const auto &expected = reference.process(orders[i]);
+            const std::size_t messages = std::max<std::size_t>(expected.size(), 1); // an order without events still sends one message
+            ASSERT_LT(at + messages, received.size()) << "order " << i + 1; // the finished message is still to come
+            for (std::size_t e = 0; e < messages; ++e, ++at) {
+                const OutboundMessage &got = received[at];
+                ASSERT_EQ(got.message_number, i + 1);
+                ASSERT_EQ(got.due_time, i * 10);
+                if (expected.empty()) {
+                    ASSERT_EQ(got.kind, OutboundKind::NO_EVENTS) << "order " << i + 1;
+                    continue;
+                }
+                ASSERT_EQ(got.kind, e + 1 == messages ? OutboundKind::LAST_EVENT : OutboundKind::EVENT) << "order " << i + 1;
+                ASSERT_EQ(matching::digest(0, got.event), matching::digest(0, expected[e]))
+                    << "order " << i + 1 << "\n  worker:    " << matching::to_string(got.event) << "\n  reference: " << matching::to_string(expected[e]);
+            }
+        }
+        EXPECT_EQ(at + 1, received.size()); // only the finished message is left
+        EXPECT_GT(worker.full_queue_waits(), 0U);
     }
 
     // ------------------ AGGREGATOR ------------------------------

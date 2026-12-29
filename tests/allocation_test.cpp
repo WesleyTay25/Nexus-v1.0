@@ -11,6 +11,7 @@
 #include "core/spsc_queue.h"
 #include "pipeline/aggregator.h"
 #include "pipeline/dispatcher.h"
+#include "pipeline/worker.h"
 #include "support/reference_book.h"
 #include "support/rng.h"
 
@@ -68,7 +69,7 @@ namespace Nexus {
         }
 
         // Counts heap allocations while the dispatcher and the aggregator are created and pass on 100'000 orders. There must be none
-        // The queues and the router are made beforehand, at startup. There is no worker yet, so the test answers every order with one event
+        // The queues and the router are made beforehand, at startup. The test plays the worker and answers every order with one event
         TEST(AllocationTest, DispatcherAndAggregatorNeverTouchTheHeap) {
             using InboundQueue = core::SPSCQueue<pipeline::InboundMessage, 1'024>;
             using OutboundQueue = core::SPSCQueue<pipeline::OutboundMessage, 1'024>;
@@ -103,6 +104,38 @@ namespace Nexus {
             EXPECT_EQ(g_allocations.load() - before, 0U);
             EXPECT_EQ(counter.events, 100'000U);
             EXPECT_EQ(counter.orders, 100'000U);
+        }
+
+        // Counts heap allocations while a worker is created and handles 100'000 orders. There must be none
+        // The engine and the queues are made beforehand, at startup
+        TEST(AllocationTest, WorkerNeverTouchesTheHeap) {
+            using Engine = matching::MatchingEngine<8'192, 512, 65'536, 8'192, 1'024>;
+            using InboundQueue = core::SPSCQueue<pipeline::InboundMessage, 1'024>;
+            using OutboundQueue = core::SPSCQueue<pipeline::OutboundMessage, 8'192>;
+
+            const core::Symbol symbol = core::make_symbol("HEAP");
+            auto engine = std::make_unique<Engine>();
+            engine->prepare_symbol({&symbol, 1});
+            auto in = std::make_unique<InboundQueue>();
+            auto out = std::make_unique<OutboundQueue>();
+
+            const std::uint64_t before = g_allocations.load();
+            pipeline::Worker<Engine, InboundQueue, OutboundQueue> worker(*engine, *in, *out);
+            std::uint64_t trades = 0;
+            for (core::OrderId id = 1; id <= 100'000; id += 1'000) {
+                // 1'000 orders at a time, so everything fits in the queues and one thread is enough. Every second order trades with the one before it
+                for (core::OrderId i = 0; i < 1'000; ++i) {
+                    in->push({.order = {.symbol = symbol, .order_id = id + i, .side = i % 2 == 0 ? core::Side::SELL : core::Side::BUY, .price = 100, .quantity = 5}});
+                }
+                in->push({.stop = true});
+                worker.run();
+                pipeline::OutboundMessage message;
+                while (out->pop(message)) {
+                    trades += message.kind != pipeline::OutboundKind::WORKER_FINISHED && message.event.type == matching::EventType::TRADE ? 1U : 0U;
+                }
+            }
+            EXPECT_EQ(g_allocations.load() - before, 0U);
+            EXPECT_EQ(trades, 50'000U);
         }
 
     } // namespace
