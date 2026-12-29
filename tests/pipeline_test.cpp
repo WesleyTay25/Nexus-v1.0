@@ -115,6 +115,10 @@ namespace {
             dispatcher.stop();
         });
 
+        // start reading only when the queue is full and the dispatcher has had time to notice. Otherwise a fast reader sometimes keeps it from ever filling up
+        while (!queue->full()) {}
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
         std::uint64_t received = 0;
         std::uint64_t mistakes = 0;
         InboundMessage message;
