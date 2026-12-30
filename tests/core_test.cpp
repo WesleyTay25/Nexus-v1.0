@@ -138,11 +138,53 @@ namespace {
         EXPECT_EQ(value, 0);
     }
 
+    // One thread: the producer still thinks the queue is full after the consumer has made room, because its copy of head is old
+    // It must look at the real head before giving up. Goes around the ring many times, with a different number of free slots every time
+    TEST(SpscQueueTest, FullQueueAcceptsAgainAfterEveryPop) {
+        core::SPSCQueue<int, 4> queue;
+        int pushed = 0;
+        int popped = 0;
+        int value = -1;
+        while (queue.push(pushed)) { ++pushed; }
+        ASSERT_EQ(pushed, 4);
+        for (int round = 0; round < 1'000; ++round) {
+            const int free_slots = round % 4 + 1;
+            for (int i = 0; i < free_slots; ++i) {
+                ASSERT_TRUE(queue.pop(value));
+                ASSERT_EQ(value, popped++);
+            }
+            for (int i = 0; i < free_slots; ++i) { ASSERT_TRUE(queue.push(pushed++)); }
+            ASSERT_FALSE(queue.push(-1)) << "there were only " << free_slots << " free slots";
+            ASSERT_EQ(queue.size(), 4U);
+        }
+    }
+
+    // One thread: the consumer has seen an empty queue, so its copy of tail is old. It must notice every new item right away,
+    // receive exactly as many as were pushed, and then see an empty queue again
+    TEST(SpscQueueTest, EmptyQueueSeesEveryNewItem) {
+        core::SPSCQueue<int, 4> queue;
+        int pushed = 0;
+        int popped = 0;
+        int value = -1;
+        ASSERT_FALSE(queue.pop(value));
+        for (int round = 0; round < 1'000; ++round) {
+            const int items = round % 4 + 1;
+            for (int i = 0; i < items; ++i) { ASSERT_TRUE(queue.push(pushed++)); }
+            for (int i = 0; i < items; ++i) {
+                ASSERT_TRUE(queue.pop(value));
+                ASSERT_EQ(value, popped++);
+            }
+            ASSERT_FALSE(queue.pop(value));
+            ASSERT_TRUE(queue.empty());
+        }
+    }
+
     // Two threads: one pushes 0 to 499'999, the other must receive every number in order
     // Run it under ThreadSanitizer too (cmake --preset tsan), which reports data races that happen to give the right answer
-    TEST(SpscQueueTest, KeepsOrderAcrossThreads) {
+    template <std::size_t Capacity>
+    void expect_order_kept_across_threads() {
         constexpr std::uint64_t N = 500'000;
-        auto queue = std::make_unique<core::SPSCQueue<std::uint64_t, 1024>>();
+        auto queue = std::make_unique<core::SPSCQueue<std::uint64_t, Capacity>>();
         std::thread producer([&queue] {
             for (std::uint64_t i = 0; i < N;) {
                 if (queue->push(i)) {
@@ -165,5 +207,10 @@ namespace {
         producer.join();
         EXPECT_EQ(mistakes, 0U);
     }
+
+    TEST(SpscQueueTest, KeepsOrderAcrossThreads) { expect_order_kept_across_threads<1'024>(); }
+
+    // With only 2 slots the queue is full or empty almost all the time, so both sides keep having to refresh their copy
+    TEST(SpscQueueTest, KeepsOrderAcrossThreadsWithATinyQueue) { expect_order_kept_across_threads<2>(); }
 
 } // namespace
