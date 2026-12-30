@@ -25,7 +25,8 @@ namespace {
     // small books, because a book with the normal sizes takes about 310 MB
     using Engine = matching::MatchingEngine<8'192, 512, 65'536, 8'192, 8'192>;
 
-    const std::vector<core::Symbol> SYMBOLS{core::make_symbol("AAPL"), core::make_symbol("MSFT"), core::make_symbol("NVDA")};
+    const std::vector<core::Symbol> SYMBOLS{core::make_symbol("AAPL"), core::make_symbol("MSFT"), core::make_symbol("NVDA"),
+        core::make_symbol("TSLA"), core::make_symbol("AMZN"), core::make_symbol("META")};
 
     // Keeps everything the aggregator hands over. Only read it after the pipeline has stopped
     struct Recorder {
@@ -104,7 +105,66 @@ namespace {
     // 2 slots per queue: every stage keeps having to wait for the next one. Waiting must not lose anything or get stuck
     TEST(PipelineTest, OneWorkerMatchesTheReferenceBooksWithTinyQueues) { expect_one_worker_matches_reference<2>(20'000); }
 
-    // Starts and stops 200 pipelines, with 0 to 9 orders each. Shutdown must never hang or lose the orders still in the queues
+    // With several workers, orders on different workers may overtake each other, so the output can't be compared as one list. Instead check every promise we make:
+    //   each order's events are exactly the reference book's, together and in the right order
+    //   global sequence numbers are 1, 2, 3... without gaps
+    //   every order is done exactly once, with its own due time
+    //   orders on the same worker (so also orders of the same symbol) come out in the order they went in
+    template <std::size_t QueueSize>
+    void expect_workers_match_references(std::size_t worker_count, std::size_t order_count) {
+        SCOPED_TRACE(std::to_string(worker_count) + " workers, queues of " + std::to_string(QueueSize));
+        const auto orders = random_orders(order_count);
+        Recorder recorder;
+        pipeline::Pipeline<Engine, Recorder, QueueSize, QueueSize> pipeline(SYMBOLS, worker_count, recorder);
+        for (std::size_t i = 0; i < orders.size(); ++i) { pipeline.dispatch(orders[i], i * 10); }
+        pipeline.stop();
+
+        // what every order should cause, worked out without any threads
+        std::map<core::Symbol, support::ReferenceBook, core::SymbolLess> references;
+        for (const auto &symbol : SYMBOLS) { references.emplace(symbol, support::ReferenceBook(symbol)); }
+        std::vector<std::vector<matching::Event>> expected;
+        for (const auto &order : orders) { expected.push_back(references.at(order.symbol).process(order)); }
+
+        const pipeline::SymbolRouter router(SYMBOLS, worker_count);
+        std::vector<pipeline::MessageNumber> last_number(worker_count, 0); // the last order that came out of each worker
+        core::SequenceNumber global_sequence = 0;
+        std::size_t orders_done = 0;
+        for (std::size_t at = 0; at < recorder.entries.size(); ++at) {
+            const std::size_t number = recorder.entries[at].message.message_number;
+            ASSERT_GE(number, 1U);
+            ASSERT_LE(number, orders.size());
+            for (const auto &event : expected[number - 1]) {
+                ASSERT_LT(at, recorder.entries.size());
+                const auto &got = recorder.entries[at++];
+                ASSERT_EQ(got.message.message_number, number) << "another order in the middle of this one";
+                ASSERT_EQ(got.global_sequence, ++global_sequence);
+                ASSERT_EQ(matching::digest(0, got.message.event), matching::digest(0, event)) << "order " << number;
+            }
+            ASSERT_LT(at, recorder.entries.size());
+            const auto &done = recorder.entries[at];
+            ASSERT_EQ(done.global_sequence, 0U) << "order " << number << " has too many events"; // 0: this is an order_done
+            ASSERT_EQ(done.message.message_number, number);
+            ASSERT_EQ(done.message.due_time, (number - 1) * 10);
+            auto &last = last_number[router.worker_of(orders[number - 1].symbol)];
+            ASSERT_GT(number, last) << "overtaken on its own worker, or done twice";
+            last = number;
+            ++orders_done;
+        }
+        EXPECT_EQ(orders_done, orders.size());
+        EXPECT_EQ(pipeline.last_global_sequence(), global_sequence);
+    }
+
+    TEST(PipelineTest, TwoWorkersMatchTheReferenceBooks) { expect_workers_match_references<1'024>(2, 50'000); }
+    TEST(PipelineTest, FourWorkersMatchTheReferenceBooks) { expect_workers_match_references<1'024>(4, 50'000); }
+
+    // 2 slots per queue, so the dispatcher, all workers and the aggregator keep having to wait for each other
+    TEST(PipelineTest, TwoWorkersMatchTheReferenceBooksWithTinyQueues) { expect_workers_match_references<2>(2, 20'000); }
+    TEST(PipelineTest, FourWorkersMatchTheReferenceBooksWithTinyQueues) { expect_workers_match_references<2>(4, 20'000); }
+
+    // More workers than symbols: some workers never get an order. They must still stop, and nothing may wait for them
+    TEST(PipelineTest, WorkersWithoutSymbolsDoNoHarm) { expect_workers_match_references<64>(8, 5'000); }
+
+    // Starts and stops 200 pipelines, with 1 to 4 workers and 0 to 9 orders each. Shutdown must never hang or lose the orders still in the queues
     // stop() is called twice, once, or not at all (then the destructor does it)
     TEST(PipelineTest, StopsCleanlyWithOrdersStillInTheQueues) {
         using SmallEngine = matching::MatchingEngine<64, 16, 256, 16, 64>;
@@ -112,8 +172,8 @@ namespace {
             const std::size_t orders = run % 10;
             Recorder recorder;
             {
-                pipeline::Pipeline<SmallEngine, Recorder> pipeline(SYMBOLS, 1, recorder);
-                for (std::size_t i = 0; i < orders; ++i) { pipeline.dispatch({.symbol = SYMBOLS[0], .order_id = i + 1, .price = 100, .quantity = 1}, 0); }
+                pipeline::Pipeline<SmallEngine, Recorder> pipeline(SYMBOLS, 1 + run % 4, recorder);
+                for (std::size_t i = 0; i < orders; ++i) { pipeline.dispatch({.symbol = SYMBOLS[i % SYMBOLS.size()], .order_id = i + 1, .price = 100, .quantity = 1}, 0); }
                 for (std::size_t i = 0; i < run % 3; ++i) { pipeline.stop(); }
             }
             ASSERT_EQ(recorder.entries.size(), orders * 3) << "run " << run; // accepted, rested, done

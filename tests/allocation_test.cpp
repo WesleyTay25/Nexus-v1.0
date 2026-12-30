@@ -150,7 +150,7 @@ namespace Nexus {
             EXPECT_EQ(trades, 50'000U);
         }
 
-        // The complete pipeline on real threads. Creating it allocates, but sending 100'000 orders through and stopping it must not
+        // The complete pipeline on real threads, with 1 and 4 workers. Creating it allocates, but sending 100'000 orders through and stopping it must not
         TEST(AllocationTest, RunningPipelineNeverTouchesTheHeap) {
             struct Counter { // the pipeline's output: only counts
                 std::uint64_t events{0};
@@ -160,21 +160,23 @@ namespace Nexus {
             };
             using Engine = matching::MatchingEngine<8'192, 512, 65'536, 8'192, 1'024>;
 
-            const std::vector<core::Symbol> symbols{core::make_symbol("AAPL"), core::make_symbol("MSFT")};
-            Counter counter;
-            const std::uint64_t at_start = g_allocations.load();
-            pipeline::Pipeline<Engine, Counter> pipeline(symbols, 1, counter);
+            const std::vector<core::Symbol> symbols{core::make_symbol("AAPL"), core::make_symbol("MSFT"), core::make_symbol("NVDA"), core::make_symbol("TSLA")};
+            for (const std::size_t workers : {1U, 4U}) {
+                Counter counter;
+                const std::uint64_t at_start = g_allocations.load();
+                pipeline::Pipeline<Engine, Counter> pipeline(symbols, workers, counter);
 
-            const std::uint64_t before = g_allocations.load();
-            EXPECT_GT(before, at_start); // shows that the counter works
-            // orders come in pairs per symbol: a sell that rests, then a buy that trades with it
-            for (core::OrderId id = 1; id <= 100'000; ++id) {
-                pipeline.dispatch({.symbol = symbols[id / 2 % 2], .order_id = id, .side = id % 2 == 0 ? core::Side::SELL : core::Side::BUY, .price = 100, .quantity = 5}, 0);
+                const std::uint64_t before = g_allocations.load();
+                EXPECT_GT(before, at_start); // shows that the counter works
+                // two orders per symbol in turn: a sell and a buy at the same price, which trade with each other
+                for (core::OrderId id = 0; id < 100'000; ++id) {
+                    pipeline.dispatch({.symbol = symbols[id / 2 % 4], .order_id = id + 1, .side = id % 2 == 0 ? core::Side::SELL : core::Side::BUY, .price = 100, .quantity = 5}, 0);
+                }
+                pipeline.stop();
+                EXPECT_EQ(g_allocations.load() - before, 0U) << workers << " workers";
+                EXPECT_EQ(counter.orders, 100'000U);
+                EXPECT_EQ(counter.events, 300'000U); // per pair: accepted, rested, accepted, trade, filled, filled
             }
-            pipeline.stop();
-            EXPECT_EQ(g_allocations.load() - before, 0U);
-            EXPECT_EQ(counter.orders, 100'000U);
-            EXPECT_GT(counter.events, 200'000U);
         }
 
     } // namespace
