@@ -1,0 +1,207 @@
+# Nexus
+
+A limit order book and matching engine in C++20, with a pipeline that spreads symbols over several threads, and a benchmark that shows when that helps and when it doesn't.
+
+- **45 ns** for a typical order on one thread, p99 125 ns, in a simulated market where 95% of orders are cancelled
+- **10.9 million orders per second** with 4 workers, 1.58x a single thread, when the load is spread evenly over 8 symbols
+- **No heap allocations and no locks** once trading has started
+- Checked against a separate, deliberately simple order book: every event has to be identical
+
+Measured on an Apple M4 Pro. [Full results below](#results), including where the pipeline loses.
+
+## What it does
+
+- **Price-time priority** with one book per symbol
+- **Order types:** limit, market, immediate-or-cancel, fill-or-kill, good-till-cancelled, stop, stop-limit, iceberg and post-only
+- **Actions:** add, cancel and modify. Making an order smaller keeps its place in the queue, a new price or a larger size loses it
+- **Events:** every change is reported as a numbered event (accepted, rested, trade, filled, cancelled and so on)
+
+## How it works
+
+```mermaid
+flowchart LR
+    C["<b>dispatcher</b><br/>numbers each order"]
+    C -- "SPSC queue" --> W1["<b>worker 1</b><br/>own engine<br/>AAPL, NVDA"]
+    C -- "SPSC queue" --> W2["<b>worker 2</b><br/>own engine<br/>MSFT, TSLA"]
+    W1 -- "SPSC queue" --> A["<b>aggregator</b><br/>one global sequence"]
+    W2 -- "SPSC queue" --> A
+    A --> O["your output"]
+```
+
+- **A book belongs to one thread.** Each symbol is assigned to a worker at startup and never moves, so the engine itself needs no locks.
+- **Threads only talk through queues.** Each queue has a single producer and a single consumer (SPSC). If one is full, the sender waits. Orders are never dropped.
+- **Orders of the same symbol stay in order.** Orders of different symbols may overtake each other. The aggregator then gives every event one global sequence number.
+- **Memory is reserved at startup.** Orders come from a fixed pool, and the maps reuse their freed nodes. A test counts heap allocations while 100,000 orders go through, and expects zero.
+
+The engine also works on its own, without the pipeline.
+
+## Results
+
+Everything was measured on an Apple M4 Pro.
+
+### The engine on one thread
+
+| Simulated order flow | Orders per second | Typical | p99 | p99.9 |
+|---|---|---|---|---|
+| `market`: 95% of orders cancelled | 22.1 M | 45 ns | 125 ns | 208 ns |
+| `mixed`: 14% of messages trade | 19.0 M | 52 ns | 167 ns | 250 ns |
+
+The time for one cancel and one add depends on the size of the book:
+
+| Live orders | 1,000 | 10,000 | 100,000 | 300,000 |
+|---|---|---|---|---|
+| Time | 49 ns | 51 ns | 80 ns | 206 ns |
+
+Most of that growth is probably the cost of reaching memory. A large book no longer fits in the cache, and on this machine main memory takes 121 ns against 7 ns for the L2 cache.
+
+### Pipeline: throughput
+
+Orders are sent as fast as possible, in million orders per second. "Bare engine" is one thread without any queues.
+
+![Bar chart of the maximum throughput with the bare engine and with 1, 2 and 4 workers. Four workers win clearly with 8 equally busy symbols, are about level when one symbol gets half of the orders, and lose clearly with 1 symbol. The table below has the numbers.](docs/throughput.png)
+
+| Input | Bare engine | 1 worker | 2 workers | 4 workers |
+|---|---|---|---|---|
+| 8 symbols, equally busy | 6.9 | 4.6 (0.67x) | 9.4 (1.37x) | **10.9 (1.58x)** |
+| 8 symbols, one gets half of all orders | 8.4 | 5.2 (0.62x) | 7.9 (0.94x) | 8.8 (1.06x) |
+| 1 symbol | 19.2 | 7.6 (0.40x) | 7.3 (0.38x) | 5.0 (0.26x) |
+
+- **Workers only help if the load is spread out.** A symbol can't be split, so with one symbol the extra threads only add work.
+- **4 workers are far from 4 times as fast.** One worker's share takes the bare engine 60 ns per order, so four of them could in theory reach about 15 ns. The pipeline takes 92 ns. The likely limit is passing messages between threads, not matching.
+- **Part of the gain isn't parallel work.** With 4 workers each engine has 2 books instead of 8, which fit better in its cache.
+
+### Pipeline: latency
+
+Orders are sent on a fixed schedule. Each cell shows typical / p99 in nanoseconds, on the equally busy input.
+
+| Orders per second | Bare engine | 1 worker | 2 workers | 4 workers |
+|---|---|---|---|---|
+| 0.5 M | 167 / 875 | 417 / 1,125 | 458 / 3,625 | 667 / 1,333 |
+| 1 M | 125 / 750 | 333 / 1,000 | 375 / 3,417 | 542 / 1,250 |
+| 2 M | 125 / 625 | 333 / 1,083 | 375 / 3,292 | 542 / 1,500 |
+| 4 M | 167 / 875 | unstable 12/15 | 417 / 3,333 | 542 / 1,750 |
+| 6 M | unstable 11/15 | overloaded | 500 / 14,167 | **625 / 2,542** |
+| 8 M | overloaded | overloaded | unstable 13/15 | unstable 13/15 |
+| 10 M | overloaded | overloaded | overloaded | overloaded |
+
+*Overloaded* means at most 7 of the 15 rounds finished on time. *Unstable 12/15* means 12 did, which is too few for a number I trust.
+
+- **10.9 M is the flat-out maximum.** On a schedule, 6 M is the highest rate I tested that 4 workers handle reliably.
+- **One open question:** with 2 workers, p99 is higher than with 1 or 4. I don't know why yet.
+
+### Conclusion
+
+Adding more threads didn't make each order faster. In the pipeline, every order also has to pass through the dispatcher, two SPSC queues and the aggregator. At 1 million orders per second, that added about 210 ns to a typical order with 1 worker, and about 420 ns with 4 workers.
+
+What the extra workers did improve is throughput. With evenly spread symbols, 2 workers handled 1.37x as many orders per second as the bare engine, and 4 workers handled 1.58x. So at low load, the pipeline costs latency. It only pays off when there are more orders than one thread can handle.
+
+**The bare engine is the better choice when:**
+- **Latency matters most and one thread can keep up.** At 4 million orders per second, its p99 was 875 ns, against 1,750 ns with 4 workers.
+- **Most orders are for one symbol.** A symbol can't be split between workers, so with a single symbol, 4 workers were almost 4 times slower.
+
+**Several workers are the better choice when:**
+- **Orders are spread over many symbols,** so every worker has something to do.
+- **There are more orders than one thread can handle.** At 6 million orders per second, 2 and 4 workers kept up in 14 of 15 rounds, and the bare engine in only 11.
+
+When one symbol got half of all orders, 4 workers were only 1.06x as fast, which is too close to call.
+
+Matching no longer seems to be the main limit. Passing messages between threads probably is.
+
+### Experiments to improve performance
+
+Each experiment starts with a suspicion, measures it, and compares the results before and after the change. [Read all of them here](experiments/). More experiments are in progress.
+
+## How it is measured
+
+- **Right answers first.** Before timing anything, both benchmarks compare the output with the reference book. If a single event is wrong, nothing is timed.
+- **Waiting counts.** Latency starts when an order *should* have been sent, not when it was. If one order is slow, the ones stuck behind it are slow too. Leaving that out is a common mistake called coordinated omission.
+- **Same orders for everyone.** The bare engine and the pipeline get identical orders, on the same schedule.
+- **Bad luck is shared.** The pipeline benchmark measures every setup once per round, in a new random order. The engine benchmark runs every scenario once per round.
+- **Official or not.** A report says so itself when its numbers shouldn't be quoted, for example on battery or with uncommitted code.
+
+## How it is tested
+
+95 tests. 91 of them also run in two extra builds: one that looks for memory errors and undefined behaviour, and one that looks for data races. The other 4 count heap allocations, which only works in the normal build.
+
+- **Random testing:** 400,000 random requests, some wrong on purpose, go to both the engine and the reference book. After every request the events must be identical.
+- **Pipeline:** the same comparison with 1, 2, 4 and 8 workers. The first three also run with queues of only 2 slots, so that the threads keep having to wait for each other.
+- **The benchmark itself:** a fake clock and a fake engine with a known speed check that it reports the right numbers.
+
+## Try it
+
+You need CMake 3.24 or newer, Ninja and a C++20 compiler. The first build downloads GoogleTest. I have only tested it on macOS with Apple clang.
+
+```bash
+cmake --preset release
+cmake --build --preset release
+./build/Nexus                  # a small demo
+ctest --preset release         # all tests
+```
+
+The sanitizer builds are called `asan` and `tsan`:
+
+```bash
+cmake --preset tsan && cmake --build --preset tsan && ctest --preset tsan
+```
+
+Benchmarks:
+
+```bash
+zsh bench/run.sh --quick       # tests and both benchmarks, about 2 minutes
+zsh bench/run.sh               # the full version, about 10 minutes
+```
+
+Using the pipeline in your own code:
+
+```cpp
+#include <cstdio>
+#include <vector>
+
+#include "matching/event_text.h"
+#include "matching/matching_engine.h"
+#include "pipeline/pipeline.h"
+
+using namespace Nexus;
+
+// receives the results, on the aggregator's thread
+struct Printer {
+    void event(const pipeline::OutboundMessage &message, core::SequenceNumber global_sequence) {
+        std::printf("%llu %s\n", static_cast<unsigned long long>(global_sequence), matching::to_string(message.event).c_str());
+    }
+    void order_done(const pipeline::OutboundMessage &) {} // called once per order, after its last event
+};
+
+int main() {
+    const std::vector<core::Symbol> symbols{core::make_symbol("AAPL"), core::make_symbol("MSFT")};
+    Printer output;
+    pipeline::Pipeline<matching::MatchingEngine<>, Printer> pipeline(symbols, 2, output); // 2 workers
+
+    // prices are whole numbers, in units of 0.0001: this is 150.25
+    // the last argument is when the order was due, which is only needed to measure latency
+    pipeline.dispatch({.symbol = symbols[0], .order_id = 1, .side = core::Side::BUY, .price = 1'502'500, .quantity = 100}, 0);
+    pipeline.stop(); // returns once every order has come out
+}
+```
+
+## Finding your way around
+
+| Folder | What's in it |
+|---|---|
+| `src/core/` | Memory pool, recycling buffer, SPSC queue, basic types |
+| `src/matching/` | Order book and matching engine |
+| `src/pipeline/` | Dispatcher, workers and aggregator |
+| `bench/` | Both benchmarks |
+| `tests/`, `support/` | Tests, and the reference book they compare with |
+| `experiments/` | Written-up performance experiments |
+
+- [Architectural Decision Guide](Order%20Book%20Matching%20Engine%20-%20Architectural%20Decision%20Guide.md): why things are built the way they are
+- [UML Diagrams](Order%20Book%20Matching%20Engine%20-%20UML%20Diagrams.md): how the parts fit together, including every step of the pipeline
+
+## Limitations
+
+- The order flow is generated, not recorded from a real exchange, and everything was measured on one laptop.
+- macOS can't tie a thread to a core, so results vary more than on a tuned Linux server.
+- There is no networking, no risk checks and no saving to disk.
+- A trader can trade with their own orders.
+- All symbols must be known at startup, and with the default sizes each book takes about 320 MB.
+- A single order that causes more than 262,144 events stops the program. The limit can be changed.
