@@ -72,11 +72,13 @@ namespace Nexus::pipeline{
         }
 
         // Results. The threads write these without locks, so only read them after stop()
+        // The two wait counters may also be read while the pipeline is empty: every order sent so far has reached order_done(), and the output has told
+        // this thread so through an atomic. The workers then have nothing to do, so nobody is writing. The benchmark needs that to leave out its setup
         [[nodiscard]] core::SequenceNumber last_global_sequence() const noexcept { assert(stopped_); return aggregator_.last_global_sequence(); }
 
         // keeps track on how often a queue was full -> whether dispatcher or aggregator waits
-        [[nodiscard]] std::uint64_t dispatcher_waits() const noexcept { assert(stopped_); return dispatcher_.full_queue_waits(); }
-        [[nodiscard]] std::uint64_t worker_waits(std::size_t worker) const noexcept { assert(stopped_); return lanes_[worker]->worker.full_queue_waits(); }
+        [[nodiscard]] std::uint64_t dispatcher_waits() const noexcept { return dispatcher_.full_queue_waits(); }
+        [[nodiscard]] std::uint64_t worker_waits(std::size_t worker) const noexcept { return lanes_[worker]->worker.full_queue_waits(); }
 
         private:
         using InboundQueue = core::SPSCQueue<InboundMessage, InboundCapacity>;

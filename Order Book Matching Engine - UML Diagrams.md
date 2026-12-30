@@ -466,7 +466,7 @@ classDiagram
 - **Owns:** the router, all lanes, the dispatcher, the aggregator and the aggregator's thread.
 - **Rules for the caller**
   - only the thread that created the pipeline may call `dispatch()` and `stop()`
-  - `last_global_sequence()`, `dispatcher_waits()` and `worker_waits()` may only be read after `stop()`, because the threads write them without locks
+  - `last_global_sequence()`, `dispatcher_waits()` and `worker_waits()` may only be read after `stop()`, because the threads write them without locks. The two wait counters may also be read while the pipeline is empty, because no thread is writing then
   - the `Output` must live longer than the pipeline
 
 #### `Lane` (a struct inside `Pipeline`)

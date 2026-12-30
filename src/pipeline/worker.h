@@ -35,7 +35,7 @@ namespace Nexus::pipeline{
         }
 
         // How many messages found the outbound queue full. A high number means the aggregator can't keep up
-        // Not atomic, so only read it after the worker's thread has been joined
+        // Not atomic, so only read it after the worker's thread has been joined, or while the whole pipeline is empty
         [[nodiscard]] std::uint64_t full_queue_waits() const noexcept { return full_queue_waits_; }
 
         private:
