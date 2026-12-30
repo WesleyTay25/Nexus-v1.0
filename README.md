@@ -109,7 +109,21 @@ Matching no longer seems to be the main limit. Passing messages between threads 
 
 ### Experiments to improve performance
 
-Each experiment starts with a suspicion, measures it, and compares the results before and after the change. [Read all of them here](experiments/). More experiments are in progress.
+More experiments are in progress.
+
+**Experiment 1: removing empty price levels**
+
+The book used to keep a price level after its last order was gone, so finding the best price meant walking past every empty level in front of it. Erasing empty levels fixed that:
+
+| Add and cancel one order, after the price has moved through | Before | After | |
+|---|---|---|---|
+| 100 levels | 184 ns | 39 ns | 4.7x faster |
+| 1,000 levels | 1,676 ns | 39 ns | 43x faster |
+| 10,000 levels | 22,883 ns | 41 ns | **560x faster** |
+
+The time no longer depends on how far the price has moved. This is a worst case I built on purpose. In simulated order flow, a typical message took 21% less time in `mixed` and 6% less in `market`.
+
+[Read the full experiment](experiments/01-empty-price-levels.md)
 
 ## How it is measured
 
