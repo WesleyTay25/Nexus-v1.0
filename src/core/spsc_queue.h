@@ -21,9 +21,23 @@ namespace Nexus::core{
         struct alignas(128) Cursor{
             std::atomic<std::uint64_t> value{0}; // ensure operations on cursor are atomic to avoid racing condition
 
-            // The owner's own copy of the other side's cursor, so it doesn't have to read the real one every time (experiment 2)
-            // The real cursor sits in a cache line that the other core keeps writing to, so reading it is slow
-            // Not atomic, because only the thread that owns this cursor ever reads or writes it
+            /* 
+                We run into a new issue where two threads are interacting with the same cache line -> True sharing
+                this happens where a thread wants to read the cache line and has to fetch it from the other core 
+                or when a thread wants to modify it and has to take ownership over the cache line
+                both cause a lot of latency problems
+                We keep a local copy of the cursor to reduce these event from happening 
+
+                Main idea: the cache_other is our most recent observation of where the queue is at
+                In the producer thread (dispatcher) it still tracks how many items are added into the queue but does not know 
+                how many are cleared by the consumer (worker)
+                It looks at the current info it has and checks if the queue looks full, when it looks full then it fetches the cache line
+                to see the real value (like schrodinger's cat lmao)
+
+                ie. last i checked, my queue has 2 customers with capacity of 4. Idc about my queue and just keep track how many more people enter
+                if 2 more enter, theres a chance my queue is full. so i go and check it and realise my queue now has 2 customers (becasue the rest were cleared)
+            */
+
             std::uint64_t cached_other{0};
         };
 
@@ -40,7 +54,6 @@ namespace Nexus::core{
         bool push(const T &value) noexcept {
             const std::uint64_t tail = tail_.value.load(std::memory_order_relaxed); // compiler is allowed to reorder instructions
 
-            // The copy can only be too old, never too new. The queue then looks fuller than it is, so we can't overwrite an unread slot
             if(tail - tail_.cached_other == N) [[unlikely]]{ // looks full, so get the real head
                 tail_.cached_other = head_.value.load(std::memory_order_acquire); // the consumer is done reading every slot before this
                 if(tail - tail_.cached_other == N) { // queue is really full
