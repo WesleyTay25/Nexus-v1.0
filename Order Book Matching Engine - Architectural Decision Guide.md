@@ -354,10 +354,10 @@ const auto head = head_.value.load(std::memory_order_relaxed);  // in pop
 
 ### 4.7 `[[unlikely]]` on full and empty
 ```cpp
-if (tail - head == N) [[unlikely]] { return false; }  // full
-if (tail == head)     [[unlikely]] { return false; }  // empty
+if (tail - tail_.cached_other == N) [[unlikely]] { ... }  // looks full
+if (head_.cached_other == head)     [[unlikely]] { ... }  // looks empty
 ```
-- Same idea as the memory pool (3.8): the compiler places the rare branch out of line, so the normal path (there's room, there's data) is a straight run of instructions.
+- `cached_other` is explained in 4.10. The hint is the same idea as in the memory pool (3.8): the compiler places the rare branch out of line, so the normal path (there's room, there's data) is a straight run of instructions.
 - It assumes a queue that's **rarely full or empty**. A consumer that spins on an often-empty queue makes "empty" the *common* case, so check the hint still matches reality once the threads are wired up. A wrong hint makes the common path slower.
 
 ### 4.8 `bool pop(T&)` instead of `std::optional<T>`
@@ -378,6 +378,23 @@ bool pop(T& value) noexcept;
 - C++17 attribute: the compiler **warns** if a caller ignores the return value.
 - It catches bugs such as calling `queue.empty();` and thinking it empties the queue, or calling `push(x);` and never checking whether it failed.
 - Use it on any function whose return value is the whole point (queries, `allocate()`, `push` / `pop` results).
+
+### 4.10 Keep a copy of the other side's cursor
+```cpp
+if (tail - tail_.cached_other == N) [[unlikely]] {                      // looks full, so get the real head
+    tail_.cached_other = head_.value.load(std::memory_order_acquire);
+    if (tail - tail_.cached_other == N) { return false; }               // really full
+}
+```
+- **The problem:** separate cache lines (4.3) stop *false* sharing, but the queue also has **true sharing**: both threads really need both cursors. The first version of `push` read `head` every time and `pop` read `tail` every time. The other thread keeps writing to that cursor, so each read may have to fetch the line from the other core.
+- **The fix:** each side remembers the last value it saw. It only reads the real cursor when the queue *looks* full (`push`) or empty (`pop`).
+- **Why an old copy is safe:** cursors only go up, so a copy is either right or too low.
+  - An old `head` makes the queue look **fuller** than it is, so the producer never overwrites an unread message.
+  - An old `tail` makes it look **emptier** than it is, so the consumer never reads a slot that isn't written yet.
+- **Release/acquire still works (4.5).** The copy came from an acquire load, so everything the other thread did before that value is visible. Skipping later loads doesn't take that away.
+- **The copy isn't atomic,** because only one thread uses it. It lives in the same cache line as the cursor that thread already owns.
+- **When it doesn't help:** if the queue is full or empty all the time, the side that waits has to read the real cursor every time anyway.
+- **Result:** 81% more throughput with 4 workers and evenly spread symbols. [Experiment 2](experiments/02-cached-cursors.md) has the measurements.
 
 ---
 
@@ -969,7 +986,7 @@ Dispatcher  ─ SPSC ─→  Worker + own MatchingEngine  ─ SPSC ─→  Aggre
 - Orders for one symbol depend on each other: a cancel must come after its add, and price-time priority only means something if orders arrive in sequence. Two threads can't share a book without locks.
 - Orders for **different** symbols never affect each other (13.2). So the symbol is the natural place to cut.
 - Each worker has its **own** engine with its **own** books. No other thread touches them while the pipeline runs, so the engine code didn't change at all and still has no locks.
-- **The price:** one symbol can never use more than one worker. With a single symbol, 4 workers reach only 0.26x the speed of the bare engine (15.9).
+- **The price:** one symbol can never use more than one worker. With a single symbol, 4 workers reach only 0.42x the speed of the bare engine (15.9).
 
 ### 14.2 Symbols are dealt out at startup
 ```cpp
@@ -1080,7 +1097,7 @@ latency = time in order_done() − due_time
 ### 15.7 A fair comparison
 - The bare engine and the pipeline get exactly the same orders.
 - There are three inputs: `balanced` (8 equally busy symbols), `hot` (one gets half of all orders) and `single` (one symbol). Showing only the first would hide where the pipeline loses.
-- ⚠ **Not all of the gain comes from working in parallel.** With 4 workers each engine has 2 books instead of 8, and those fit better in its cache. The bare engine takes 145 ns per order with all 8 symbols, but only 60 ns with the 2 symbols of one worker. The report prints both.
+- ⚠ **Not all of the gain comes from working in parallel.** With 4 workers each engine has 2 books instead of 8, and those fit better in its cache. The bare engine takes 145 ns per order with all 8 symbols, but only 58 ns with the 2 symbols of one worker. The report prints both.
 - About 95% of the orders in the simulated market are cancelled. The sources for that are in `bench/scenarios.h`, together with the parts that are our own choice.
 
 ### 15.8 Official and trial runs
@@ -1088,22 +1105,24 @@ latency = time in order_done() − due_time
 - Otherwise the report says why not, so a number measured on battery can't be quoted by mistake.
 
 ### 15.9 What the official run showed
-Apple M4 Pro, 30 December 2026. The [full report](docs/official-2026-12-30.txt) has every number.
+Apple M4 Pro, 31 December 2026. The [full report](docs/official-2026-12-31.txt) has every number.
 
 | | Bare engine | 4 workers |
 |---|---|---|
-| Maximum throughput, `balanced` | 6.9 M orders/s | 10.9 M orders/s (1.58x) |
-| Maximum throughput, `hot` | 8.4 M orders/s | 8.8 M orders/s (1.06x) |
-| Maximum throughput, `single` | 19.2 M orders/s | 5.0 M orders/s (0.26x) |
-| Typical / p99 at 1 M orders/s | 125 / 750 ns | 542 / 1,250 ns |
-| Typical / p99 at 6 M orders/s | unstable, 11 of 15 rounds kept up | 625 / 2,542 ns |
+| Maximum throughput, `balanced` | 6.9 M orders/s | 19.7 M orders/s (2.85x) |
+| Maximum throughput, `hot` | 8.4 M orders/s | 11.4 M orders/s (1.36x) |
+| Maximum throughput, `single` | 20.0 M orders/s | 8.3 M orders/s (0.42x) |
+| Typical / p99 at 1 M orders/s | 125 / 750 ns | 417 / 958 ns |
+| Typical / p99 at 6 M orders/s | 333 / 18,667 ns | 417 / 1,042 ns |
+| Typical / p99 at 10 M orders/s | overloaded | 458 / 1,292 ns |
 
-- **Matching isn't the main limit with 4 workers.** One worker's share takes 60 ns per order, so four in parallel could reach about 15 ns. The pipeline takes 92 ns. The likely cause is passing messages between threads, but that hasn't been proven yet.
+- **Passing messages was the main limit with 4 workers.** The [run before](docs/official-2026-12-30.txt) reached 10.9 M orders/s on `balanced` (1.58x). Only the queue changed in between (4.10).
+- **There is still room.** One worker's share takes 58 ns per order, so four in parallel could reach about 15 ns. The pipeline takes 51 ns.
 - **Known weak points:**
   - In the latency runs, the bare engine's single thread also waits for the schedule and reads the clock. In the pipeline, other threads do that.
   - Close to a setup's limit, p99 jumps around because of stalls of up to a few milliseconds. They come at a different place in every run, so macOS pausing a thread is the likely cause.
-  - With 2 workers, p99 at low rates is higher than with 1 or 4 workers. The cause is unknown.
-- The report shows commit `ca5b5e7`. The git history was cleaned up afterwards, which changed the IDs: the same code is now commit `673c06c`.
+  - With 2 workers, p99 is higher than with 1 or 4 workers. The cause is unknown.
+- The run before shows commit `ca5b5e7`. The git history was cleaned up afterwards, which changed the IDs: the same code is now commit `673c06c`.
 
 ### 15.10 How correctness is tested
 
@@ -1133,6 +1152,7 @@ Apple M4 Pro, 30 December 2026. The [full report](docs/official-2026-12-30.txt) 
 | cache line | the unit the CPU moves between memory and cache: 128 B on Apple Silicon, 64 B on x86 |
 | line straddle / split | an object or a single value spans two cache lines, costing two accesses instead of one |
 | false sharing | two threads write different data in the same cache line, so the cores keep stealing it from each other |
+| true sharing | two threads really use the same data, so its cache line has to move between their cores. Only using it less often helps |
 | `[[likely]]` / `[[unlikely]]` | branch hint that mainly affects code layout |
 | `memory_order_release` / `acquire` | publish data on one thread / safely observe it on another |
 | `memory_order_relaxed` | atomic (no torn reads) but no ordering; safe for a cursor only this thread writes |

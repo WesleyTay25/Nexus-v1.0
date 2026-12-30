@@ -3,7 +3,7 @@
 A limit order book and matching engine in C++20, with a pipeline that spreads symbols over several threads, and a benchmark that shows when that helps and when it doesn't.
 
 - **45 ns** for a typical order on one thread, p99 125 ns, in a simulated market where 95% of orders are cancelled
-- **10.9 million orders per second** with 4 workers, 1.58x a single thread, when the load is spread evenly over 8 symbols
+- **19.7 million orders per second** with 4 workers, 2.85x a single thread, when the load is spread evenly over 8 symbols
 - **No heap allocations and no locks** once trading has started
 - Checked against a separate, deliberately simple order book: every event has to be identical
 
@@ -37,37 +37,37 @@ The engine also works on its own, without the pipeline.
 
 ## Results
 
-Everything was measured on an Apple M4 Pro. Here is the [full benchmark report](docs/official-2026-12-30.txt).
+Everything was measured on an Apple M4 Pro. Here is the [full benchmark report](docs/official-2026-12-31.txt).
 
 ### The engine on one thread
 
 | Simulated order flow | Orders per second | Typical | p99 | p99.9 |
 |---|---|---|---|---|
-| `market`: 95% of orders cancelled | 22.1 M | 45 ns | 125 ns | 208 ns |
-| `mixed`: 14% of messages trade | 19.0 M | 52 ns | 167 ns | 250 ns |
+| `market`: 95% of orders cancelled | 21.9 M | 45 ns | 125 ns | 208 ns |
+| `mixed`: 14% of messages trade | 19.2 M | 52 ns | 167 ns | 250 ns |
 
 The time for one cancel and one add depends on the size of the book:
 
 | Live orders | 1,000 | 10,000 | 100,000 | 300,000 |
 |---|---|---|---|---|
-| Time | 49 ns | 51 ns | 80 ns | 206 ns |
+| Time | 49 ns | 51 ns | 79 ns | 204 ns |
 
-Most of that growth is probably the cost of reaching memory. A large book no longer fits in the cache, and on this machine main memory takes 121 ns against 7 ns for the L2 cache.
+Most of that growth is probably the cost of reaching memory. A large book no longer fits in the cache, and on this machine main memory takes 122 ns against 7 ns for the L2 cache.
 
 ### Pipeline: throughput
 
 Orders are sent as fast as possible, in million orders per second. "Bare engine" is one thread without any queues.
 
-![Bar chart of the maximum throughput with the bare engine and with 1, 2 and 4 workers. Four workers win clearly with 8 equally busy symbols, are about level when one symbol gets half of the orders, and lose clearly with 1 symbol. The table below has the numbers.](docs/throughput.png)
+![Bar chart of the maximum throughput with the bare engine and with 1, 2 and 4 workers. Four workers win clearly with 8 equally busy symbols, win by less when one symbol gets half of the orders, and lose clearly with 1 symbol. The table below has the numbers.](docs/throughput.png)
 
 | Input | Bare engine | 1 worker | 2 workers | 4 workers |
 |---|---|---|---|---|
-| 8 symbols, equally busy | 6.9 | 4.6 (0.67x) | 9.4 (1.37x) | **10.9 (1.58x)** |
-| 8 symbols, one gets half of all orders | 8.4 | 5.2 (0.62x) | 7.9 (0.94x) | 8.8 (1.06x) |
-| 1 symbol | 19.2 | 7.6 (0.40x) | 7.3 (0.38x) | 5.0 (0.26x) |
+| 8 symbols, equally busy | 6.9 | 5.0 (0.72x) | 10.2 (1.47x) | **19.7 (2.85x)** |
+| 8 symbols, one gets half of all orders | 8.4 | 5.8 (0.69x) | 9.4 (1.13x) | 11.4 (1.36x) |
+| 1 symbol | 20.0 | 9.9 (0.49x) | 9.8 (0.49x) | 8.3 (0.42x) |
 
 - **Workers only help if the load is spread out.** A symbol can't be split, so with one symbol the extra threads only add work.
-- **4 workers are far from 4 times as fast.** One worker's share takes the bare engine 60 ns per order, so four of them could in theory reach about 15 ns. The pipeline takes 92 ns. The likely limit is passing messages between threads, not matching.
+- **4 workers could still be faster.** One worker's share takes the bare engine 58 ns per order, so four of them could in theory reach about 15 ns. The pipeline takes 51 ns. Most of the difference is probably the cost of passing messages between threads.
 - **Part of the gain isn't parallel work.** With 4 workers each engine has 2 books instead of 8, which fit better in its cache.
 
 ### Pipeline: latency
@@ -76,36 +76,36 @@ Orders are sent on a fixed schedule. Each cell shows typical / p99 in nanosecond
 
 | Orders per second | Bare engine | 1 worker | 2 workers | 4 workers |
 |---|---|---|---|---|
-| 0.5 M | 167 / 875 | 417 / 1,125 | 458 / 3,625 | 667 / 1,333 |
-| 1 M | 125 / 750 | 333 / 1,000 | 375 / 3,417 | 542 / 1,250 |
-| 2 M | 125 / 625 | 333 / 1,083 | 375 / 3,292 | 542 / 1,500 |
-| 4 M | 167 / 875 | unstable 12/15 | 417 / 3,333 | 542 / 1,750 |
-| 6 M | unstable 11/15 | overloaded | 500 / 14,167 | **625 / 2,542** |
-| 8 M | overloaded | overloaded | unstable 13/15 | unstable 13/15 |
-| 10 M | overloaded | overloaded | overloaded | overloaded |
+| 0.5 M | 167 / 875 | 375 / 1,083 | 375 / 3,250 | 500 / 1,125 |
+| 1 M | 125 / 750 | 292 / 917 | 333 / 1,292 | 417 / 958 |
+| 2 M | 125 / 667 | 292 / 875 | 292 / 3,125 | 417 / 917 |
+| 4 M | 167 / 792 | unstable 13/15 | 333 / 2,375 | 417 / 1,000 |
+| 6 M | 333 / 18,667 | overloaded | 375 / 3,167 | **417 / 1,042** |
+| 8 M | overloaded | overloaded | 500 / 4,833 | **417 / 1,125** |
+| 10 M | overloaded | overloaded | overloaded | **458 / 1,292** |
 
-*Overloaded* means at most 7 of the 15 rounds finished on time. *Unstable 12/15* means 12 did, which is too few for a number I trust.
+*Overloaded* means at most 7 of the 15 rounds finished on time. *Unstable 13/15* means 13 did, which is too few for a number I trust.
 
-- **10.9 M is the flat-out maximum.** On a schedule, 6 M is the highest rate I tested that 4 workers handle reliably.
+- **19.7 M is the flat-out maximum.** On a schedule, 4 workers kept up with 10 M in all 15 rounds. That is the highest rate I tested.
 - **One open question:** with 2 workers, p99 is higher than with 1 or 4. I don't know why yet.
 
 ### Conclusion
 
-Adding more threads didn't make each order faster. In the pipeline, every order also has to pass through the dispatcher, two SPSC queues and the aggregator. At 1 million orders per second, that added about 210 ns to a typical order with 1 worker, and about 420 ns with 4 workers.
+Adding more threads didn't make each order faster. In the pipeline, every order also has to pass through the dispatcher, two SPSC queues and the aggregator. At 1 million orders per second, that added about 170 ns to a typical order with 1 worker, and about 290 ns with 4 workers.
 
-What the extra workers did improve is throughput. With evenly spread symbols, 2 workers handled 1.37x as many orders per second as the bare engine, and 4 workers handled 1.58x. So at low load, the pipeline costs latency. It only pays off when there are more orders than one thread can handle.
+What the extra workers did improve is throughput. With evenly spread symbols, 2 workers handled 1.47x as many orders per second as the bare engine, and 4 workers handled 2.85x. So at low load, the pipeline costs latency. It only pays off when there are more orders than one thread can handle.
 
 **The bare engine is the better choice when:**
-- **Latency matters most and one thread can keep up.** At 4 million orders per second, its p99 was 875 ns, against 1,750 ns with 4 workers.
-- **Most orders are for one symbol.** A symbol can't be split between workers, so with a single symbol, 4 workers were almost 4 times slower.
+- **Latency matters most and one thread can keep up.** At 4 million orders per second, its p99 was 792 ns, against 1,000 ns with 4 workers.
+- **Most orders are for one symbol.** A symbol can't be split between workers, so with a single symbol, 4 workers were more than 2 times slower.
 
 **Several workers are the better choice when:**
 - **Orders are spread over many symbols,** so every worker has something to do.
-- **There are more orders than one thread can handle.** At 6 million orders per second, 2 and 4 workers kept up in 14 of 15 rounds, and the bare engine in only 11.
+- **There are more orders than one thread can handle.** At 8 million orders per second, 4 workers kept up in all 15 rounds, and the bare engine in none.
 
-When one symbol got half of all orders, 4 workers were only 1.06x as fast, which is too close to call.
+When one symbol got half of all orders, 4 workers were only 1.36x as fast, because one worker gets most of the work.
 
-Matching no longer seems to be the main limit. Passing messages between threads probably is.
+With 4 workers, the main limit was passing messages between threads, not matching. Making the queues cheaper in [experiment 2](experiments/02-cached-cursors.md) raised the maximum from 10.9 to 19.7 million orders per second.
 
 ### Experiments to improve performance
 
@@ -125,6 +125,18 @@ The time no longer depends on how far the price has moved. This is a worst case 
 
 [Read the full experiment](experiments/01-empty-price-levels.md)
 
+**Experiment 2: caching the queue cursors**
+
+Every push and pop used to read a cursor that another thread keeps changing, so the cache line had to move between cores again and again (true sharing). Now each side keeps its own copy, and only reads the real cursor when the queue looks full or empty. With 4 workers at full speed, that cut these reads from 5.2 to 1.2 per order:
+
+| 4 workers, 8 equally busy symbols | Before | After | |
+|---|---|---|---|
+| Maximum throughput | 10.9 M/s | 19.7 M/s | **81% more** |
+| Typical order at 1 M orders/s | 542 ns | 417 ns | 23% less |
+| p99 at 1 M orders/s | 1,250 ns | 958 ns | 23% less |
+
+[Read the full experiment](experiments/02-cached-cursors.md)
+
 ## How it is measured
 
 - **Right answers first.** Before timing anything, both benchmarks compare the output with the reference book. If a single event is wrong, nothing is timed.
@@ -135,7 +147,7 @@ The time no longer depends on how far the price has moved. This is a worst case 
 
 ## How it is tested
 
-95 tests. 91 of them also run in two extra builds: one that looks for memory errors and undefined behaviour, and one that looks for data races. The other 4 count heap allocations, which only works in the normal build.
+98 tests. 94 of them also run in two extra builds: one that looks for memory errors and undefined behaviour, and one that looks for data races. The other 4 count heap allocations, which only works in the normal build.
 
 - **Random testing:** 400,000 random requests, some wrong on purpose, go to both the engine and the reference book. After every request the events must be identical.
 - **Pipeline:** the same comparison with 1, 2, 4 and 8 workers. The first three also run with queues of only 2 slots, so that the threads keep having to wait for each other.

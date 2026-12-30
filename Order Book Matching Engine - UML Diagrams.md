@@ -520,7 +520,9 @@ classDiagram
 - **Must be:** the only one popping from the outbound queues.
 
 #### `SPSCQueue` (`core/spsc_queue.h`)
-- **Responsible for:** handing copies of messages from one thread to another, in order. A message only becomes visible once it has been written completely (guide 4.5).
+- **Responsible for**
+  - handing copies of messages from one thread to another, in order. A message only becomes visible once it has been written completely (guide 4.5)
+  - keeping a copy of the other side's cursor on each side, so the real one is only read when the queue looks full or empty (guide 4.10)
 - **Not responsible for:** waiting. `push()` returns `false` when full and `pop()` returns `false` when empty. The dispatcher, worker and aggregator decide to wait.
 
 #### `MatchingEngine` and `OrderBook` (`matching/`)

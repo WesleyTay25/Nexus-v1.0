@@ -1,0 +1,235 @@
+
+---------------------------------------- ENGINE -----------------------------------------
+
+Apple M4 Pro    commit d5dc15c
+Official run
+Engine check: 25 of 25 scenarios match the reference book
+
+REALISTIC FLOW
+                                     messages/s   typical       p99     p99.9
+  market  95% of orders cancelled       21.90 M     45 ns    125 ns    208 ns
+  mixed   14% of messages trade         19.20 M     52 ns    167 ns    250 ns
+
+BOOK    cancel + add, by number of live orders
+     live orders            time                     size     time
+           1,000         48.6 ns                     1.0x     1.0x
+          10,000         51.1 ns                    10.0x     1.1x
+         100,000         79.2 ns                   100.0x     1.6x
+         300,000        204.1 ns                   300.0x     4.2x
+
+BOOK-FULL    same, once the finished ID history is full
+     live orders            time                     size     time
+           1,000         66.6 ns                     1.0x     1.0x
+          10,000         78.5 ns                    10.0x     1.2x
+         100,000        115.2 ns                   100.0x     1.7x
+         300,000        238.7 ns                   300.0x     3.6x
+
+SWEEP    one order clearing several price levels
+          levels            time       per level     size     time
+               1         38.3 ns         38.3 ns     1.0x     1.0x
+              10        226.5 ns         22.6 ns    10.0x     5.9x
+             100      2,493.8 ns         24.9 ns   100.0x    65.1x
+
+CASCADE    one trade setting off several stops
+           stops            time        per stop     size     time
+               1         71.5 ns         71.5 ns     1.0x     1.0x
+              10        403.1 ns         40.3 ns    10.0x     5.6x
+             100      4,336.5 ns         43.4 ns   100.0x    60.7x
+
+STOP-CANCEL    cancel + add, by number of waiting stops
+   waiting stops            time                     size     time
+           1,000        131.6 ns                     1.0x     1.0x
+          10,000        383.0 ns                    10.0x     2.9x
+
+DRIFT    add + cancel, after the price has moved
+      old prices            time                     size     time
+               0         37.2 ns                        -        -
+             100         40.2 ns                     1.0x     1.0x
+           1,000         40.5 ns                    10.0x     1.0x
+          10,000         40.0 ns                   100.0x     1.0x
+
+BOUNCE    add + cancel, price standing still (1) or moving up and down over 5 levels
+     levels used            time                     size     time
+               1         30.5 ns                     1.0x     1.0x
+               5         45.3 ns                     5.0x     1.5x
+
+MEMORY    this computer, not the engine
+  L1 cache 0.9 ns    L2 cache 7.1 ns    main memory 122.1 ns
+
+---------------------------------------- DETAILS ----------------------------------------
+
+MACHINE
+  compiler  Apple LLVM 17.0.0 (clang-1700.0.13.5)
+  flags     Release -O3 -DNDEBUG -mcpu=native
+  load      1.6 programs wanted a core during the last minute
+  clock     1 tick = 41.67 ns, one reading costs 5.9 ns
+  noise     doing nothing for 0.5 s: longest interruption 72.1 us, 0.111% of the time lost
+
+TYPICAL COST: whole blocks timed together. Middle of 15 rounds, and the 95% range for this run (separate runs can differ by more)
+
+  scenario          live orders  one operation           ns   95% range
+  market                  10499  message               45.5   45.1 - 45.9
+  mixed                    9999  message               51.5   50.5 - 52.6
+  book-1000                1000  cancel + add          48.6   48.3 - 48.8
+  book-10000              10000  cancel + add          51.1   50.6 - 51.2
+  book-100000            100000  cancel + add          79.2   78.7 - 79.8
+  book-300000            300000  cancel + add         204.1   202.8 - 206.6
+  book-full-1000           1000  cancel + add          66.6   66.1 - 66.8
+  book-full-10000         10000  cancel + add          78.5   77.7 - 81.5
+  book-full-100000       100000  cancel + add         115.2   112.8 - 118.5
+  book-full-300000       300000  cancel + add         238.7   233.9 - 247.4
+  sweep-1                  2000  sweep                 38.3   37.8 - 39.6
+  sweep-10                 2000  sweep                226.5   225.0 - 231.0
+  sweep-100                2000  sweep              2,493.8   2,483.3 - 2,506.2
+  cascade-1                2000  cascade               71.5   70.6 - 72.7
+  cascade-10               2000  cascade              403.1   387.9 - 420.0
+  cascade-100              2000  cascade            4,336.5   4,269.8 - 4,403.1
+  stop-cancel-1000         2000  cancel + add         131.6   130.8 - 132.2
+  stop-cancel-10000       11000  cancel + add         383.0   379.0 - 384.9
+  drift-0                  1000  add + cancel          37.2   36.8 - 38.1
+  drift-100                1000  add + cancel          40.2   40.0 - 40.8
+  drift-1000               1000  add + cancel          40.5   40.0 - 41.9
+  drift-10000              1000  add + cancel          40.0   40.0 - 40.0
+  drift-25000              1000  add + cancel          40.0   40.0 - 40.4
+  bounce-1                 1001  add + cancel          30.5   29.3 - 31.5
+  bounce-5                 1001  add + cancel          45.3   44.9 - 46.2
+
+SLOW CASES: every message timed on its own, in ns (steps of 42 ns, includes about 6 ns for reading the clock)
+
+  scenario          kind         timed        p99      p99.9   repeatable   worst seen
+  market            all      3,000,000        125        208        1,125       22,333
+                    add      1,402,920         83         83          208        7,208
+                    cancel   1,370,460        167        208          292       14,375
+                    modify     139,605         83        125          167        1,000
+                    trade       56,340        250      1,000        1,125       22,333
+                    stop        30,675        125        208          333          500
+  mixed             all      3,000,000        167        250          417       26,667
+                    add      1,528,110         83        167          333       26,667
+                    cancel     914,190         83        167          417       16,250
+                    modify     140,190         83        167          208          292
+                    trade      417,510        208        292          292       23,458
+  book-1000         all      1,800,000         83         83          250       23,167
+  book-10000        all      1,800,000         42         83          250       29,875
+  book-100000       all      1,800,000        125        250          250        9,708
+  book-300000       all      1,800,000        375        458          542       29,958
+  book-full-1000    all      1,800,000         83         83          333       22,208
+  book-full-10000   all      1,800,000         83        125          167       29,167
+  book-full-100000  all      1,800,000        167        250          292       32,125
+  book-full-300000  all      1,800,000        417        500          583       43,417
+  sweep-1           all        750,000         83         83          208        6,833
+  sweep-10          all         75,000        292        333          458        3,417
+  sweep-100         all         15,000      2,917      3,667        2,958        9,500
+  cascade-1         all        750,000        125        125          250       27,458
+  cascade-10        all         75,000        500        583          833       10,958
+  cascade-100       all         15,000      5,125      6,292        5,458       23,542
+  stop-cancel-1000  all        600,000        125        167          208       22,917
+  stop-cancel-10000 all        600,000        542        625          708       35,208
+  drift-0           all        750,000         42         42          250          333
+  drift-100         all        750,000         42         42          125        5,917
+  drift-1000        all        750,000         42         42          167        8,625
+  drift-10000       all         30,000         42         42           83          500
+  drift-25000       all         30,000         42         42           42          333
+  bounce-1          all      1,500,000         42         42          250       30,750
+  bounce-5          all      1,500,000         42         42          250        6,125
+
+  repeatable: the slowest message after taking each message's middle time over all rounds. Points at our code
+  worst seen: the slowest single measurement. Includes macOS interrupting us
+
+Saved to results/runs.jsonl
+
+--------------------------------------- PIPELINE ----------------------------------------
+
+Apple M4 Pro    commit d5dc15c
+Official run
+Check: 9 of 9 combinations match the reference books
+
+SUMMARY
+  Highest throughput     19.7 M orders/s with 4 workers, 2.85x the bare engine (balanced input)
+  Cost of the pipeline   +167 ns on a typical order (1 worker, 1 M orders/s)
+  Pipeline has lower p99 from 6.0 M orders/s (of the rates tested)
+
+THROUGHPUT    million orders per second, longer is better
+
+  BALANCED    8 symbols, all equally busy
+    bare engine  ██████████                       6.9 M    1.00x
+       1 worker  ███████                          5.0 M    0.72x
+      2 workers  ███████████████                 10.2 M    1.47x
+      4 workers  ██████████████████████████████  19.7 M    2.85x
+
+  HOT    8 symbols, one gets half of all orders
+    bare engine  █████████████                    8.4 M    1.00x
+       1 worker  █████████                        5.8 M    0.69x
+      2 workers  ██████████████                   9.4 M    1.13x
+      4 workers  █████████████████               11.4 M    1.36x
+
+  SINGLE    1 symbol, so extra workers can't help
+    bare engine  ██████████████████████████████  20.0 M    1.00x
+       1 worker  ███████████████                  9.9 M    0.49x
+      2 workers  ███████████████                  9.8 M    0.49x
+      4 workers  █████████████                    8.3 M    0.42x
+
+LATENCY    typical / p99 in ns, balanced input, shorter is better
+
+   orders/s      bare engine         1 worker        2 workers        4 workers
+      0.5 M        167 / 875      375 / 1,083      375 / 3,250      500 / 1,125
+      1.0 M        125 / 750        292 / 917      333 / 1,292        417 / 958
+      2.0 M        125 / 667        292 / 875      292 / 3,125        417 / 917
+      4.0 M        167 / 792   unstable 13/15      333 / 2,375      417 / 1,000
+      6.0 M     333 / 18,667       overloaded      375 / 3,167      417 / 1,042
+      8.0 M       overloaded       overloaded      500 / 4,833      417 / 1,125
+     10.0 M       overloaded       overloaded       overloaded      458 / 1,292
+
+  A round keeps up if its last order is done on time. At most 0.2% + 100 microseconds late is still on time
+  overloaded: only 7 or fewer of the 15 rounds kept up. Orders arrive faster than this setup can handle them
+  unstable 13/15: only 13 of the 15 rounds kept up, so there is no reliable number. At least 14 are needed
+
+---------------------------------------- DETAILS ----------------------------------------
+
+THROUGHPUT    range of the rounds in million orders per second, and how often a queue was full
+
+  BALANCED
+                          range    dispatcher waited    workers waited
+    bare engine       6.8 - 7.0                    -                 -
+       1 worker       5.0 - 5.0                98.0%              0.0%
+      2 workers      9.9 - 10.4                45.8%              0.0%
+      4 workers     18.6 - 20.3                12.5%              0.0%
+
+  HOT
+                          range    dispatcher waited    workers waited
+    bare engine       8.3 - 8.4                    -                 -
+       1 worker       5.7 - 5.8                96.5%              0.0%
+      2 workers       8.6 - 9.6                65.3%              0.0%
+      4 workers     10.7 - 12.2                27.2%              0.0%
+
+  SINGLE
+                          range    dispatcher waited    workers waited
+    bare engine     19.7 - 20.1                    -                 -
+       1 worker       9.7 - 9.9                92.2%              0.0%
+      2 workers       9.4 - 9.9                91.9%              0.0%
+      4 workers       7.4 - 8.9                70.5%              0.0%
+
+FEWER BOOKS    the bare engine with all 8 symbols: 144.7 ns per order, with only the 2 symbols of one worker: 58.0 ns
+
+P99.9    1 in 1,000 orders is slower than this, in ns
+
+   orders/s      bare engine         1 worker        2 workers        4 workers
+      0.5 M            2,542            4,750            4,708            4,458
+      1.0 M            3,667            4,875            5,542            4,250
+      2.0 M            5,542            6,708            5,750            4,792
+      4.0 M           10,375   unstable 13/15            6,250            8,625
+      6.0 M           41,208       overloaded           10,833            7,708
+      8.0 M       overloaded       overloaded           47,667            6,083
+     10.0 M       overloaded       overloaded       overloaded            7,125
+
+KEPT UP    in how many rounds the orders were handled as fast as they arrived
+
+   orders/s      bare engine         1 worker        2 workers        4 workers
+      0.5 M            15/15            15/15            15/15            15/15
+      1.0 M            15/15            15/15            15/15            15/15
+      2.0 M            15/15            15/15            15/15            15/15
+      4.0 M            15/15            13/15            15/15            15/15
+      6.0 M            15/15             0/15            15/15            15/15
+      8.0 M             0/15             0/15            14/15            15/15
+     10.0 M             0/15             0/15             6/15            15/15
+
+Saved to results/pipeline.jsonl
