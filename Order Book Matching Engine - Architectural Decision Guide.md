@@ -183,7 +183,7 @@ The rule is "**no allocation after startup**", not "no `new` ever". Note the dif
 
 ### 3.3 Capacity `N` as a template parameter
 ```cpp
-template <typename T, std::size_t N> class MemoryPool;
+template <typename T, std::size_t N, std::size_t SlotAlignment = 128U> class MemoryPool;
 ```
 - `N` is a compile-time constant, so the compiler can treat it as a literal.
 - Benefits: constant folding, loop unrolling, and replacing `% N` with `& (N - 1)`.
@@ -192,35 +192,52 @@ template <typename T, std::size_t N> class MemoryPool;
 
 ### 3.4 Cache-line-aligned slots
 ```cpp
-struct alignas((alignof(T) > 128U) ? alignof(T) : 128U) Slot {
-    std::array<std::byte, sizeof(T)> storage{};
+template <typename T, std::size_t N, std::size_t SlotAlignment = 128U>
+class MemoryPool {
+    struct alignas((alignof(T) > SlotAlignment) ? alignof(T) : SlotAlignment) Slot {
+        std::array<std::byte, sizeof(T)> storage{};
+    };
+    // ...
 };
 ```
 How it works:
 - `alignof(T)` is T's **alignment requirement** (1, 2, 4 or 8 for normal structs). It comes from T's fields, **not** its size.
-- The expression is `max(alignof(T), 128)`. It's almost always 128, unless T was explicitly declared with a larger `alignas`.
-- `sizeof(Slot)` is rounded up to a **multiple of the alignment**, so each slot starts on a cache line and no two slots share one.
+- The expression is `max(alignof(T), SlotAlignment)`. By default that is 128, unless T was explicitly declared with a larger `alignas`.
+- `sizeof(Slot)` is rounded up to a **multiple of the alignment**, so with the default each slot starts on a cache line and no two slots share one.
 - 128 is used because **Apple Silicon (M4 Pro) has 128-byte cache lines** (`sysctl hw.cachelinesize`). x86 uses 64.
 
-| `sizeof(T)` | `sizeof(Slot)` | Cache lines per slot (128 B lines) |
+| `sizeof(T)` | `sizeof(Slot)` by default | Cache lines per slot (128 B lines) |
 |---|---|---|
 | 24 | 128 | 1 |
 | 128 | 128 | 1 |
 | 130 | 256 | 2 |
 
-What it buys:
+What the default buys:
 - **No line straddling:** a slot never touches more lines than its size requires.
 - **No false sharing:** two threads using neighbouring slots never fight over one line.
 
-⚠ **Trade-off to be aware of:** the pool is single-threaded (3.9), so **false sharing can't happen inside it**, and the padding mostly wastes memory. A 24-byte `T` uses 128 bytes per slot (81% padding), which means fewer orders fit in cache. It's a safe default, but packing tightly is often faster for single-threaded access. **Measure both** once the engine works. The bigger gain is shaping `Order` to fit a cache line exactly.
+⚠ **The cost is memory.** The pool is single-threaded (3.9), so **false sharing can't happen inside it**, and the space between objects is simply unused. A 24-byte `T` takes 128 bytes per slot (81% unused), so fewer objects fit in the cache.
 
-**Why keep 128 even on x86?** Aligning to 128 is never *worse* on x86:
+**That's why orders are packed.** The order pool passes `alignof(Order)` as `SlotAlignment`, so its slots have no gaps:
+```cpp
+core::MemoryPool<Order, OrderCapacity, alignof(Order)> order_pool_{};
+```
+
+| Order pool | Per order | 1,000,000 orders | Orders that cross a 128 B line |
+|---|---|---|---|
+| Before | 128 bytes | 128 MB | none |
+| Packed | 96 bytes | 96 MB | half |
+
+- [Experiment 3](experiments/03-packing-orders.md) compared the two. Books with 100,000 or more live orders became about 5 to 6% faster.
+- Price levels keep the default. There are far fewer of them, so packing them would save little.
+
+**Why is the default 128 even on x86?** Aligning to 128 is never *worse* on x86:
 - 128 is a multiple of 64, so every slot also starts on a 64-byte boundary. A T still uses the minimum number of 64-byte lines and never straddles an extra one.
 - Intel's **adjacent-line prefetcher** often fetches 64-byte lines in 128-byte-aligned pairs, which is why many low-latency libraries (for example Facebook's Folly) separate data at 128 bytes on x86 too.
 - Switching to 64 would make things **worse** on Apple Silicon: a slot could start halfway through a 128-byte line and straddle two.
-- The only cost on x86 is memory for small T. For `Order` (already 128 bytes) it costs nothing.
+- The only cost on x86 is memory for small T.
 
-So 128 is a good single value for both platforms. A per-platform constant is only worth it if memory for small T becomes a concern.
+So 128 is a good default for both platforms. A pool with many small objects can choose a smaller value, as the order pool does.
 
 ### 3.5 Free list: O(1) allocate and deallocate
 - The free list is a singly linked list of unused slots.
@@ -229,7 +246,7 @@ So 128 is a good single value for both platforms. A per-platform constant is onl
 ### 3.6 Intrusive free list: zero extra memory
 - A free slot holds no object, so its own storage holds the `FreeNode* next` pointer. The list lives **inside** the free slots.
 - A non-intrusive list (such as `std::list<Slot*>`) needs separate nodes, which means **extra memory and its own allocations**, defeating the purpose.
-- This is why `static_assert(sizeof(T) >= sizeof(void*))` exists: the slot must be large enough to hold a pointer while free. (With 128-byte slots this always holds, but the assert documents the assumption.)
+- This is why `static_assert(sizeof(T) >= sizeof(void*))` exists: the slot must be large enough to hold a pointer while free. A second assert checks that the slot is **aligned** for a pointer, which matters now that a pool can choose a smaller `SlotAlignment`.
 
 ### 3.7 Non-copyable, non-movable
 - Copy and move constructors and assignment operators are `= delete`.
@@ -482,17 +499,18 @@ Exact layout of the current `Order` (from the compiler's layout dump):
 | 32–35 | `display_quantity` | 72–79 | `prev` |
 | 36–39 | `hidden_quantity` | 80–87 | `next` |
 | 40–43 | `peak_quantity` | 88–95 | `parent_level` |
-| **44–47** | *padding (4)* | **96–127** | *tail padding (32)* |
+| **44–47** | *padding (4)* | | |
 
-- 83 bytes of data, 13 bytes of padding between fields, 32 bytes of tail padding. `sizeof(Order) == 128`, `alignof(Order) == 64`.
+- 83 bytes of data and 13 bytes of padding between fields. `sizeof(Order) == 96`, `alignof(Order) == 8`. A `static_assert` on the size fails the build if the struct grows.
 - Padding between fields comes from **declaration order**: a 1-byte `side` followed by an 8-byte `price` forces 7 bytes of padding. Grouping fields from largest to smallest removes almost all of it (2.7).
-- Tail padding comes from `alignas(64)`: the size must be a multiple of 64, and the next multiple after 96 is 128. **Reordering can't remove tail padding**, only move padding around. To get below 128 bytes, the data itself has to shrink below 64 bytes.
+- `Order` used to be `alignas(64)`. That rounded its size up to the next multiple of 64, so every order carried 32 bytes of **tail padding** and took 128 bytes. [Experiment 3](experiments/03-packing-orders.md) removed it.
 
-**On your Mac (128-byte lines):** an Order inside the memory pool starts on a 128-byte boundary (`Slot` is `alignas(128)`), so the whole Order is **one cache line**. Touching any field brings in every other field, so field proximity doesn't matter.
+**On your Mac (128-byte lines):** orders are packed next to each other (3.4), so four orders share three cache lines. Half of the orders fit in **one line**, the other half start in one and end in the next. Field order only matters for that second half.
 
-**On x86 (64-byte lines):** the Order spans **two lines**. When matching walks a price level it touches `quantity`, `next` and friends on every order, so you want all of those **hot** fields in the first 64 bytes, and rarely used **cold** fields (`timestamp`, `trigger_price`, `original_quantity`) after them. In the current order, `prev`, `next` and `parent_level` sit at 72–95, in the second line.
+**On x86 (64-byte lines):** the Order always spans **two lines**, with or without `alignas(64)`. When matching walks a price level it touches `quantity`, `next` and friends on every order, so you want those **hot** fields close together, and rarely used **cold** fields (`timestamp`, `trigger_price`, `original_quantity`) away from them. In the current order, `prev`, `next` and `parent_level` sit at 72–95, far from `quantity` at 24, so matching usually needs both lines.
 
 **What about adjacent-line prefetching?** Intel CPUs often fetch a 64-byte line's 128-byte-aligned "buddy" automatically, which makes the two-line cost smaller than it looks. But:
+- it only helps orders whose two lines form such a pair, which is half of them now that orders are packed,
 - the buddy line goes into **L2, not L1**, so touching it is still an L1 miss (about 14 cycles instead of about 4),
 - the prefetcher is a **hint**: it's throttled when memory bandwidth is busy and is often disabled on low-latency servers for predictability,
 - the cold half still occupies cache space, so fewer orders fit.
@@ -729,18 +747,18 @@ BidMap bids_;                             // declared after
 - Each map holds a pointer to a buffer **inside the same `OrderBook`**. If the book moved, those pointers would still refer to the old location.
 - Same idea as the memory pool (3.7), and deleting the operations turns the mistake into a compile error.
 
-### 10.8 The total cost: about 320 MB per book
+### 10.8 The total cost: about 290 MB per book
 
 | Part | Default capacity | Memory |
 |---|---|---|
 | Order index | 1,000,000 live + 65,536 finished | 153 MB |
-| Order pool | 1,000,000 × 128 bytes | 128 MB |
+| Order pool | 1,000,000 × 96 bytes | 96 MB |
 | Event storage | 262,144 × 72 bytes | 19 MB |
 | Stop indexes | 2 × 65,536 | 17 MB |
 | Level indexes | 2 × 10,000 | 2.6 MB |
 | Finished ID ring buffer | 65,536 × 8 bytes | 0.5 MB |
 
-- Each `OrderBook` handles **one symbol**, so ten symbols at these defaults need about 3.2 GB.
+- Each `OrderBook` handles **one symbol**, so ten symbols at these defaults need about 2.9 GB.
 - The capacities are template parameters, so a quiet symbol can use a smaller book.
 
 ---
@@ -953,7 +971,7 @@ std::map<core::Symbol, std::unique_ptr<Book>, core::SymbolLess> books_;
 ```
 - Each symbol has its own completely independent book, with its own maps, pools and event storage. Orders for AAPL can never interact with orders for MSFT.
 - **`std::unique_ptr<Book>`, not `Book` by value:**
-  - a book is huge (about 320 MB at default capacities, 10.8), and each one gets its own heap allocation,
+  - a book is huge (about 290 MB at default capacities, 10.8), and each one gets its own heap allocation,
   - `OrderBook` is deliberately non-movable (10.7), and a pointer means the map never needs to move it,
   - the book's address never changes, so pointers into it stay valid.
 - **`std::map` with `SymbolLess`** rather than a hash map: an exchange has relatively few symbols, so O(log S) lookup is cheap. Iteration order is always the same (alphabetical), which keeps anything that walks all books deterministic (7.2).
@@ -964,7 +982,7 @@ void prepare_symbol(std::span<const core::Symbol> symbols);
 ```
 - Creating a book allocates and zero-fills hundreds of megabytes. That's far too slow to happen while orders are waiting.
 - `prepare_symbol()` creates a book for every listed symbol **before trading starts**, so the first order for a symbol finds its book ready.
-- It's the **only** place a book is created. `process_order()` looks the symbol up, and if there's no book it returns a single `OrderRejected` with `UNKNOWN_SYMBOL`. A typo such as `AAPLL` costs one lookup instead of a 320 MB allocation on the hot path.
+- It's the **only** place a book is created. `process_order()` looks the symbol up, and if there's no book it returns a single `OrderRejected` with `UNKNOWN_SYMBOL`. A typo such as `AAPLL` costs one lookup instead of a 290 MB allocation on the hot path.
 - That event doesn't come from a book, so it has no per-book sequence number and carries **0** (2.2). The engine keeps it in its own small buffer, valid until the next call like any other result (11.1).
 
 ### 13.4 Read-only access
@@ -994,7 +1012,7 @@ workers_.try_emplace(key(symbol), workers_.size() % worker_count);
 ```
 - The first symbol goes to worker 0, the second to worker 1, and so on, like dealing cards.
 - **Why not hash the symbol?** It would be shorter, but with a handful of symbols a hash can easily put most of them on one worker. Dealing them out always gives every worker about the same number.
-- **The assignment never changes.** A book lives inside one worker, so moving a symbol would mean moving a 320 MB book while orders are waiting.
+- **The assignment never changes.** A book lives inside one worker, so moving a symbol would mean moving a 290 MB book while orders are waiting.
 - ⚠ An equal number of *symbols* isn't an equal amount of *work*. If one symbol is very busy, so is its worker. The `hot` input in the benchmark shows what that costs.
 - An unknown symbol goes to worker 0, whose engine rejects it (13.3). The sender always gets an answer.
 
@@ -1097,7 +1115,7 @@ latency = time in order_done() − due_time
 ### 15.7 A fair comparison
 - The bare engine and the pipeline get exactly the same orders.
 - There are three inputs: `balanced` (8 equally busy symbols), `hot` (one gets half of all orders) and `single` (one symbol). Showing only the first would hide where the pipeline loses.
-- ⚠ **Not all of the gain comes from working in parallel.** With 4 workers each engine has 2 books instead of 8, and those fit better in its cache. The bare engine takes 145 ns per order with all 8 symbols, but only 58 ns with the 2 symbols of one worker. The report prints both.
+- ⚠ **Not all of the gain comes from working in parallel.** With 4 workers each engine has 2 books instead of 8, and those fit better in its cache. The bare engine takes 138 ns per order with all 8 symbols, but only 58 ns with the 2 symbols of one worker. The report prints both.
 - About 95% of the orders in the simulated market are cancelled. The sources for that are in `bench/scenarios.h`, together with the parts that are our own choice.
 
 ### 15.8 Official and trial runs
@@ -1105,24 +1123,24 @@ latency = time in order_done() − due_time
 - Otherwise the report says why not, so a number measured on battery can't be quoted by mistake.
 
 ### 15.9 What the official run showed
-Apple M4 Pro, 31 December 2026. The [full report](docs/official-2026-12-31.txt) has every number.
+Apple M4 Pro, 31 December 2026. The [full report](docs/official-2026-12-31-0326.txt) has every number.
 
 | | Bare engine | 4 workers |
 |---|---|---|
-| Maximum throughput, `balanced` | 6.9 M orders/s | 19.7 M orders/s (2.85x) |
-| Maximum throughput, `hot` | 8.4 M orders/s | 11.4 M orders/s (1.36x) |
-| Maximum throughput, `single` | 20.0 M orders/s | 8.3 M orders/s (0.42x) |
-| Typical / p99 at 1 M orders/s | 125 / 750 ns | 417 / 958 ns |
-| Typical / p99 at 6 M orders/s | 333 / 18,667 ns | 417 / 1,042 ns |
-| Typical / p99 at 10 M orders/s | overloaded | 458 / 1,292 ns |
+| Maximum throughput, `balanced` | 7.3 M orders/s | 19.2 M orders/s (2.65x) |
+| Maximum throughput, `hot` | 8.6 M orders/s | 12.6 M orders/s (1.45x) |
+| Maximum throughput, `single` | 20.2 M orders/s | 8.2 M orders/s (0.41x) |
+| Typical / p99 at 1 M orders/s | 125 / 708 ns | 417 / 958 ns |
+| Typical / p99 at 6 M orders/s | 250 / 5,708 ns | 417 / 917 ns |
+| Typical / p99 at 10 M orders/s | overloaded | 458 / 1,208 ns |
 
-- **Passing messages was the main limit with 4 workers.** The [run before](docs/official-2026-12-30.txt) reached 10.9 M orders/s on `balanced` (1.58x). Only the queue changed in between (4.10).
-- **There is still room.** One worker's share takes 58 ns per order, so four in parallel could reach about 15 ns. The pipeline takes 51 ns.
+- **Passing messages was the main limit with 4 workers.** Changing only the queue (4.10) raised `balanced` from [10.9 M](docs/official-2026-12-30.txt) to [19.7 M orders/s](docs/official-2026-12-31.txt).
+- **There is still room.** One worker's share takes 58 ns per order, so four in parallel could reach about 15 ns. The pipeline takes 52 ns.
 - **Known weak points:**
   - In the latency runs, the bare engine's single thread also waits for the schedule and reads the clock. In the pipeline, other threads do that.
   - Close to a setup's limit, p99 jumps around because of stalls of up to a few milliseconds. They come at a different place in every run, so macOS pausing a thread is the likely cause.
-  - With 2 workers, p99 is higher than with 1 or 4 workers. The cause is unknown.
-- The run before shows commit `ca5b5e7`. The git history was cleaned up afterwards, which changed the IDs: the same code is now commit `673c06c`.
+  - With 2 workers, p99 is higher than with 1 or 4 workers at most rates. The cause is unknown.
+- The report of 30 December shows commit `ca5b5e7`. The git history was cleaned up afterwards, which changed the IDs: the same code is now commit `673c06c`.
 
 ### 15.10 How correctness is tested
 
