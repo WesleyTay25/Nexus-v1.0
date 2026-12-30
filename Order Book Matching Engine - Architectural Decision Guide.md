@@ -50,8 +50,8 @@ include(FetchContent)
 **⚠ Correction:** FetchContent downloads dependencies at **configure time** (`cmake -S . -B build`), not compile time, and stores them in `build/_deps/`. It has nothing to do with runtime latency, because a compiled program never fetches dependencies at runtime anyway.
 
 The real reasons to use it:
-- **Reproducibility:** pin an exact version (`GIT_TAG v1.8.3`, never a branch), so every machine builds the same code.
-- **No system installs:** nobody needs to `brew install` the right version of Google Benchmark or GoogleTest.
+- **Reproducibility:** pin an exact version (`GIT_TAG v1.15.2`, never a branch), so every machine builds the same code.
+- **No system installs:** nobody needs to `brew install` the right version of GoogleTest.
 - **Offline rebuilds:** after the first fetch, set `FETCHCONTENT_FULLY_DISCONNECTED=ON` to build from the local copy without network access.
 
 Dependency declarations live in `cmake/Dependencies.cmake` to keep the main `CMakeLists.txt` clean.
@@ -61,7 +61,7 @@ Dependency declarations live in `cmake/Dependencies.cmake` to keep the main `CMa
 add_library(Nexus_project INTERFACE)
 ```
 - An `INTERFACE` library compiles nothing itself. It's a **bundle of settings** (include paths, C++ standard, warnings, flags).
-- Every executable (`Nexus`, `terminal`, `liquidity`, benchmarks later) links to it with `target_link_libraries(... PRIVATE Nexus_project)` and inherits all those settings. You change a flag in one place.
+- Every executable (`Nexus`, the tests and both benchmarks) links to it with `target_link_libraries(... PRIVATE Nexus_project)` and inherits all those settings. You change a flag in one place.
 - It fits a mostly header-only codebase: the core (`types.h`, `memory_pool.h`, the queue, the order book) is headers, and each executable is one `.cpp`.
 
 ### 1.5 ➕ Warnings and `-fno-exceptions`
@@ -956,10 +956,169 @@ void prepare_symbol(std::span<const core::Symbol> symbols);
 
 ---
 
-## 14. Benchmarking and verification (to come)
-- Google Benchmark through FetchContent (1.3).
-- Measure **percentiles** (p50, p99, p99.9), not just the mean.
-- Always benchmark a **Release** build (1.7).
+## 14. The multi-worker pipeline (`src/pipeline/`)
+
+The [UML guide](Order%20Book%20Matching%20Engine%20-%20UML%20Diagrams.md) (section 4) shows how the pipeline works step by step. This section is about **why** it's built that way.
+
+```
+caller's thread          one thread per worker              one thread
+Dispatcher  ─ SPSC ─→  Worker + own MatchingEngine  ─ SPSC ─→  Aggregator ─→ Output
+```
+
+### 14.1 Split the work by symbol
+- Orders for one symbol depend on each other: a cancel must come after its add, and price-time priority only means something if orders arrive in sequence. Two threads can't share a book without locks.
+- Orders for **different** symbols never affect each other (13.2). So the symbol is the natural place to cut.
+- Each worker has its **own** engine with its **own** books. No other thread touches them while the pipeline runs, so the engine code didn't change at all and still has no locks.
+- **The price:** one symbol can never use more than one worker. With a single symbol, 4 workers reach only 0.26x the speed of the bare engine (15.9).
+
+### 14.2 Symbols are dealt out at startup
+```cpp
+workers_.try_emplace(key(symbol), workers_.size() % worker_count);
+```
+- The first symbol goes to worker 0, the second to worker 1, and so on, like dealing cards.
+- **Why not hash the symbol?** It would be shorter, but with a handful of symbols a hash can easily put most of them on one worker. Dealing them out always gives every worker about the same number.
+- **The assignment never changes.** A book lives inside one worker, so moving a symbol would mean moving a 320 MB book while orders are waiting.
+- ⚠ An equal number of *symbols* isn't an equal amount of *work*. If one symbol is very busy, so is its worker. The `hot` input in the benchmark shows what that costs.
+- An unknown symbol goes to worker 0, whose engine rejects it (13.3). The sender always gets an answer.
+
+### 14.3 The dispatcher runs on the caller's thread
+- `dispatch()` only numbers the order, looks up the worker and pushes one message. A thread of its own would need another queue in front of it, and every queue adds latency.
+- The rule that follows: only the thread that created the pipeline may call `dispatch()` and `stop()`. Otherwise the inbound queues would have two producers, and an SPSC queue allows only one (4.1).
+
+### 14.4 Two queues per worker instead of one shared queue
+- A single queue that all workers write their results into would need several producers. That means compare-and-swap loops, with the workers fighting over one cursor.
+- With one outbound queue per worker, every queue keeps exactly one producer and one consumer, so the simple SPSC queue is enough everywhere.
+- The aggregator pays for it: it has to look at every queue in turn.
+
+### 14.5 Events are copied into the queue
+- `process_order()` returns a `std::span` into the engine's own buffer, and the next order overwrites that buffer (11.1). Sending the span to another thread would let the aggregator read events while they are being overwritten.
+- So the worker copies each event into an `OutboundMessage` (104 bytes, less than one 128-byte cache line). After that, both threads are independent.
+
+### 14.6 Marking the end of an order
+- One order can cause no events at all or thousands, so the aggregator can't know by itself when an order is complete.
+- Each message carries an `OutboundKind`: `EVENT`, `LAST_EVENT`, `NO_EVENTS` or `WORKER_FINISHED`.
+- **Why not send a separate "done" message after every order?** That would be one more queue operation for every order. Marking the last event costs nothing extra.
+
+### 14.7 The aggregator gives out the global sequence number
+- Each book already numbers its own events (2.2). But "event 50 of AAPL" and "event 50 of MSFT" say nothing about each other, and anyone reading the whole stream needs one order for everything.
+- Only one thread can hand out such a number without atomics, and the aggregator is the one place where all events come together.
+- It takes **one whole order** from a worker before it moves on to the next. The events of one order stay together, and a busy worker can't keep the others waiting forever.
+- ⚠ **What it doesn't promise:** orders on different workers may come out in a different order than they went in, and that can differ from run to run. Putting them back in input order would mean waiting for the slowest worker every time. The `message_number` is still there for anyone who needs the original order.
+
+### 14.8 A full queue means waiting, never dropping
+- An exchange can't lose an order or a fill. If a queue is full, the sender waits until there is room. A slow stage therefore slows down the stage before it (**backpressure**), all the way back to the caller.
+- `dispatcher_waits()` and `worker_waits()` count how many messages found a full queue, which shows where the slow stage is. They are plain integers, because making them atomic would cost time on every wait. The rule instead: read them after `stop()`, or while the pipeline is empty.
+
+### 14.9 Spin instead of sleep
+- A waiting thread keeps checking its queue in a loop (`core::spin_pause()`). Putting a thread to sleep and waking it again takes microseconds, which is longer than handling many orders.
+- **The price:** every pipeline thread keeps a core busy, even when there is nothing to do. N workers need N + 2 cores, so the number of fast cores limits the number of workers.
+- macOS can't tie a thread to a core. `core::prefer_fast_core()` asks for the highest priority class, which is a request and not a guarantee.
+
+### 14.10 Stopping without losing an order
+- The stop signal is a **message in the queue**, not a flag on the side. It waits behind the last order, so a worker has handled every order before it sees the stop.
+- Each worker then sends `WORKER_FINISHED`, and the aggregator returns once it has one from every worker. Only then does `stop()` return.
+- With a separate `stop` flag, a worker could see the flag while orders are still in its queue.
+
+### 14.11 Everything is allocated in the constructor
+- Engines, books, queues and threads are all created at startup. After that the pipeline doesn't touch the heap, following the guiding principle (0). A test counts allocations while 100,000 orders go through and expects zero.
+- The lists of lanes and queues are `std::array`s with room for 16 workers. A `std::vector` would work too, but a fixed array makes it impossible to allocate by accident later.
+- The dispatcher and the aggregator update their own counters on different threads, so each gets its own cache line with `alignas(128)`. This is the same false sharing problem as with the queue cursors (4.3).
+
+### 14.12 Engine, queue and output are template parameters
+- The compiler knows the exact types, so calls can be inlined and there is no vtable (5.4).
+- It also makes testing easier: tests use small books, queues with 2 slots that are almost always full, and an `Output` that records everything. The benchmark uses an `Output` that reads the clock, so nobody else pays for that.
+
+---
+
+## 15. Benchmarking and verification
+
+### 15.1 A small harness of our own
+The first plan was Google Benchmark. A harness of our own (`bench/`) does four things this project needs:
+- it checks that the answers are right before it times anything
+- it reports percentiles of single orders, not only an average per call
+- it sends orders on a fixed schedule (15.5)
+- it saves the commit, the compiler flags and a hash of the input with every result, so two results are only compared if they measured the same thing
+
+### 15.2 Right answers first
+- A fast wrong answer is worthless. Before timing, the benchmark compares every event with `support/reference_book.h`: a second order book that is written to be simple instead of fast.
+- If a single event differs, nothing is timed.
+- While timing, only the number of events is checked. Comparing every event would be measured too.
+
+### 15.3 Two ways to time the engine
+One tick of the Mac's clock is 41.67 ns, about as long as one whole order takes. So there are two measurements:
+
+| | How | Good for |
+|---|---|---|
+| Typical cost | time a block of 1,000 messages and divide | a precise typical time |
+| Slow cases | time every message on its own | p99, p99.9 and the worst case. A slow message can't hide in an average |
+
+### 15.4 Medians, rounds and shuffling
+- Every number is the **median** of 15 rounds. One interrupted round can pull an average up, but not a median.
+- The range next to it runs from the 4th to the 12th of the 15 values. If the rounds are independent, that contains the true median about 96% of the time.
+- One round measures everything once. If the Mac slows down for a minute, all setups suffer instead of one looking bad.
+- The pipeline benchmark also **shuffles** the setups in every round, so none of them always runs first. The seed is fixed, so every run uses the same shuffles.
+
+### 15.5 Latency starts when an order was due
+```
+latency = time in order_done() − due_time
+```
+- Orders follow a fixed schedule: at 1 million per second, order 5 is due 5 µs after the start, whatever happened before it.
+- **Example:** order 5 takes 500 µs instead of 0.5 µs. Order 6 can only start about 499 µs late. If its clock started when it was really sent, it would look fast. Measured from its due time, it is slow too, which is what its sender would notice.
+- Leaving that waiting time out is called **coordinated omission**. It makes the slow cases look much better than they are.
+- The bare engine runs on the same schedule, otherwise the comparison wouldn't be fair.
+
+### 15.6 When a number means nothing
+- If orders arrive faster than they can be handled, the queue grows for as long as the test runs. The latency then only shows how long the test was.
+- A round **keeps up** if its last order is done at most 0.2% + 100 µs behind schedule.
+
+| Rounds that kept up | The report shows |
+|---|---|
+| 14 or 15 | the numbers |
+| 8 to 13 | `unstable 11/15` |
+| 7 or fewer | `overloaded` |
+
+### 15.7 A fair comparison
+- The bare engine and the pipeline get exactly the same orders.
+- There are three inputs: `balanced` (8 equally busy symbols), `hot` (one gets half of all orders) and `single` (one symbol). Showing only the first would hide where the pipeline loses.
+- ⚠ **Not all of the gain comes from working in parallel.** With 4 workers each engine has 2 books instead of 8, and those fit better in its cache. The bare engine takes 145 ns per order with all 8 symbols, but only 60 ns with the 2 symbols of one worker. The report prints both.
+- About 95% of the orders in the simulated market are cancelled. The sources for that are in `bench/scenarios.h`, together with the parts that are our own choice.
+
+### 15.8 Official and trial runs
+- `bench/run.sh` builds, runs all tests and then both benchmarks. It works in any conditions, but only calls a run **official** on mains power, with Low Power Mode off, everything committed and 15 rounds.
+- Otherwise the report says why not, so a number measured on battery can't be quoted by mistake.
+
+### 15.9 What the official run showed
+Apple M4 Pro, 30 December 2026. The [full report](docs/official-2026-12-30.txt) has every number.
+
+| | Bare engine | 4 workers |
+|---|---|---|
+| Maximum throughput, `balanced` | 6.9 M orders/s | 10.9 M orders/s (1.58x) |
+| Maximum throughput, `hot` | 8.4 M orders/s | 8.8 M orders/s (1.06x) |
+| Maximum throughput, `single` | 19.2 M orders/s | 5.0 M orders/s (0.26x) |
+| Typical / p99 at 1 M orders/s | 125 / 750 ns | 542 / 1,250 ns |
+| Typical / p99 at 6 M orders/s | unstable, 11 of 15 rounds kept up | 625 / 2,542 ns |
+
+- **Matching isn't the main limit with 4 workers.** One worker's share takes 60 ns per order, so four in parallel could reach about 15 ns. The pipeline takes 92 ns. The likely cause is passing messages between threads, but that hasn't been proven yet.
+- **Known weak points:**
+  - In the latency runs, the bare engine's single thread also waits for the schedule and reads the clock. In the pipeline, other threads do that.
+  - Close to a setup's limit, p99 jumps around because of stalls of up to a few milliseconds. They come at a different place in every run, so macOS pausing a thread is the likely cause.
+  - With 2 workers, p99 at low rates is higher than with 1 or 4 workers. The cause is unknown.
+- The report shows commit `ca5b5e7`. The git history was cleaned up afterwards, which changed the IDs: the same code is now commit `673c06c`.
+
+### 15.10 How correctness is tested
+
+| Method | What it catches |
+|---|---|
+| Unit tests | one rule at a time, for example that an iceberg goes to the back of the queue |
+| Random testing | 400,000 random requests, some wrong on purpose, compared with the reference book after every request |
+| Pipeline tests | the same comparison with 1, 2, 4 and 8 workers. Orders may overtake each other, so the tests check what must hold in **every** possible order |
+| Address and undefined behaviour sanitizers | reads after free, overflows |
+| Thread sanitizer | data races, also ones that happened to cause no wrong answer |
+| Allocation test | replaces `operator new` and expects no calls while orders go through |
+| Tests of the benchmark | a fake clock and a fake engine with a known speed, so the right result is known in advance |
+
+- The sanitizer builds keep `assert` switched on. CMake's `RelWithDebInfo` turns it off by default.
+- ⚠ Threaded tests can pass by luck. One test failed in about 1 of 5 runs in the release build but had looked fine before, so threaded tests are repeated many times after a change.
 
 ---
 
@@ -995,3 +1154,8 @@ void prepare_symbol(std::span<const core::Symbol> symbols);
 | aggressor / passive | the incoming order that trades / the resting order it trades against |
 | stop cascade | triggered stops trade, move the price and trigger more stops |
 | cancel/replace | modify by cancelling and re-entering the order; it loses its place in the queue |
+| backpressure | a slow stage makes the stage before it wait, instead of losing data |
+| spinning | checking again and again in a loop instead of sleeping; fast to react, but keeps a core busy |
+| p99 | 99% of the values are this small or smaller, so 1 in 100 is slower |
+| throughput / latency | how many orders per second / how long one order takes |
+| coordinated omission | leaving out the time an order waited behind a slow one, which hides the slow cases |

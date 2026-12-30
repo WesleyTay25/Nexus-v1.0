@@ -81,32 +81,6 @@ target_link_libraries(
         Nexus_project   
 )
 
-## TERMINAL FOR UI
-
-add_executable(
-    terminal
-    tools/terminal.cpp 
-)
-
-target_link_libraries(
-    terminal
-    PRIVATE
-        Nexus_project  # link library to this project
-)
-
-## SIMULATE LIQUIDITY
-
-add_executable(
-    liquidity
-    tools/liquidity.cpp 
-)
-
-target_link_libraries(
-    liquidity
-    PRIVATE
-        Nexus_project  # link library to this project
-)
-
 ## TESTS
 
 if(NEXUS_BUILD_TESTS)

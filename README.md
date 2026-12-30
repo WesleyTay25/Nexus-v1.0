@@ -37,7 +37,7 @@ The engine also works on its own, without the pipeline.
 
 ## Results
 
-Everything was measured on an Apple M4 Pro.
+Everything was measured on an Apple M4 Pro. Here is the [full benchmark report](docs/official-2026-12-30.txt).
 
 ### The engine on one thread
 

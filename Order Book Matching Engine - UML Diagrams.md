@@ -15,8 +15,8 @@ Who talks to whom, and which thread each part runs on.
 ```mermaid
 flowchart LR
     subgraph CLIENTS["Clients"]
-        TERM["terminal<br/>(tools/terminal.cpp)"]
-        BOT["liquidity bot<br/>(tools/liquidity.cpp)"]
+        TERM["terminal"]
+        BOT["liquidity bot"]
     end
 
     subgraph NET["Network thread (Part 2)"]
@@ -73,7 +73,7 @@ flowchart LR
 
 - **Each worker thread owns its own order books.** Nothing else touches a book, so the books need no locks (guide 3.9).
 - Data crosses threads **only through SPSC queues**, as copied, trivially copyable structs (`InboundMessage`, `OutboundMessage`), never as pointers.
-- There is no gateway yet, so for now only the tests call `dispatch()`.
+- There is no gateway yet, so for now only the tests and the benchmark call `dispatch()`.
 
 ---
 
@@ -530,7 +530,7 @@ classDiagram
 #### `Output` (written by whoever uses the pipeline)
 - **Responsible for**
   - `event(message, global_sequence)`: what to do with an event, for example store it, publish it or count it
-  - `order_done(message)`: what to do when an order is complete. The latency benchmark will read the clock here
+  - `order_done(message)`: what to do when an order is complete. The latency benchmark reads the clock here
 - **Keep it fast:** it runs on the aggregator's thread, so a slow `Output` slows down the whole pipeline.
 
 ### 4.4 The messages and the three numbers
