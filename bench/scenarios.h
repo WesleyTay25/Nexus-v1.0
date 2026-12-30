@@ -253,9 +253,11 @@ namespace Nexus::bench{
     //   SEC, "Equity Market Speed and Relative Order Placement" (2014): about 10 cancels per trade at the best price, 79 to 117 further away
     //   arXiv 2606.01183, a matching engine paper: 95% of regular orders are cancelled in its (also synthetic) workload
     // Both sources say nothing about stop orders, so 500 waiting stops and 2% of the messages are our own choice, like the share of modifies (5%)
-    inline Workload make_market(std::size_t live = 10'000, std::size_t parked = 500, std::size_t timed = 200'000){
-        WorkloadBuilder builder("market", "message", 1);
-        support::Rng rng(1);
+    // The pipeline benchmark builds one per symbol, each with its own seed so they don't all do the same thing at the same time
+    inline Workload make_market(std::size_t live = 10'000, std::size_t parked = 500, std::size_t timed = 200'000,
+        core::Symbol symbol = core::make_symbol("BENCH"), std::uint64_t seed = 1){
+        WorkloadBuilder builder("market", "message", 1, symbol);
+        support::Rng rng(seed);
         core::Price mid = TOP_BID; // bids at mid and below, asks at mid + 1 and above
         std::vector<core::OrderId> ids;
         std::vector<core::OrderId> stop_ids; // may contain stops that have fired in the meantime

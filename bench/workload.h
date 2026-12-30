@@ -56,8 +56,8 @@ namespace Nexus::bench{
 
     class WorkloadBuilder{
         public:
-        WorkloadBuilder(std::string name, std::string operation, std::size_t messages_per_operation)
-        : symbol_(core::make_symbol("BENCH")), reference_(symbol_) {
+        WorkloadBuilder(std::string name, std::string operation, std::size_t messages_per_operation, core::Symbol symbol = core::make_symbol("BENCH"))
+        : symbol_(symbol), reference_(symbol_) {
             workload_.name = std::move(name);
             workload_.operation = std::move(operation);
             workload_.messages_per_operation = messages_per_operation;

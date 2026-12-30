@@ -39,6 +39,12 @@ namespace Nexus::bench{
         return text.size() >= width ? " " + text : std::string(width - text.size(), ' ') + text;
     }
 
+    // A title in the middle of a line of dashes, 89 characters wide: ------ ENGINE ------
+    [[nodiscard]] inline std::string banner(const std::string &title){
+        const std::size_t dashes = 87 - std::min<std::size_t>(title.size(), 87);
+        return std::string(dashes / 2, '-') + " " + title + " " + std::string(dashes - dashes / 2, '-') + "\n";
+    }
+
     struct Row{
         double size; // how many orders, levels, stops or prices
         std::string scenario;

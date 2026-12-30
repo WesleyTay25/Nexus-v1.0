@@ -18,30 +18,13 @@
 
 #include "bench/cache_latency.h"
 #include "bench/clock.h"
+#include "bench/machine.h"
 #include "bench/runner.h"
 #include "bench/scenarios.h"
 #include "bench/stats.h"
 #include "bench/summary.h"
 #include "build_info.h"
-
-#if defined(__APPLE__)
-#include <pthread/qos.h>
-#endif
-#include <unistd.h>
-
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-#define NEXUS_SLOW_BUILD true
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
-#define NEXUS_SLOW_BUILD true
-#endif
-#endif
-#if !defined(NEXUS_SLOW_BUILD) && !defined(__OPTIMIZE__)
-#define NEXUS_SLOW_BUILD true
-#endif
-#if !defined(NEXUS_SLOW_BUILD)
-#define NEXUS_SLOW_BUILD false
-#endif
+#include "core/thread_priority.h"
 
 using namespace Nexus;
 using namespace Nexus::bench;
@@ -50,64 +33,6 @@ namespace{
 
     using Engine = matching::MatchingEngine<1'000'000, 10'000, 262'144, 65'536, HISTORY>;
     static_assert(std::is_same_v<Engine, matching::MatchingEngine<>>, "measure the engine with its normal sizes");
-
-    // ------------------ THE MACHINE ------------------------------
-
-    // Mac cores can't be reserved for one program. This asks for the highest priority, which keeps us on the fast cores
-    void ask_for_fast_core(){
-#if defined(__APPLE__)
-        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-#endif
-    }
-
-    // runs a command and returns what it printed. Only used before timing starts
-    std::string output_of(const char *command){
-        std::string text;
-        if (FILE *pipe = popen(command, "r")){
-            char buffer[256];
-            while (std::fgets(buffer, sizeof buffer, pipe) != nullptr) { text += buffer; }
-            pclose(pipe);
-        }
-        while (!text.empty() && text.back() == '\n') { text.pop_back(); }
-        return text;
-    }
-
-    struct Machine{
-        std::string cpu;
-        bool on_battery{false};
-        bool low_power{false};
-        double load{0}; // how many programs wanted a core during the last minute, on average
-        double clock_cost{0}; // ticks
-        Noise noise;
-        CacheLatency latency;
-    };
-
-    Machine inspect_machine(){
-        Machine machine;
-#if defined(__APPLE__)
-        machine.cpu = output_of("sysctl -n machdep.cpu.brand_string");
-        machine.on_battery = output_of("pmset -g batt").find("Battery Power") != std::string::npos;
-        const std::string mode = output_of("pmset -g | grep lowpowermode");
-        machine.low_power = !mode.empty() && mode.back() == '1';
-#endif
-        double load[1]{};
-        if (getloadavg(load, 1) == 1) { machine.load = load[0]; }
-        machine.clock_cost = clock_cost_ticks<TickClock>();
-        machine.noise = measure_noise<TickClock>(0.5);
-        machine.latency = measure_cache_latency<TickClock>(); // after the noise check, so the core is already at full speed
-        return machine;
-    }
-
-    // reasons why these numbers must not be quoted. Empty means the run is official
-    std::vector<std::string> problems(const Machine &machine, int rounds){
-        std::vector<std::string> found;
-        if (NEXUS_SLOW_BUILD) { found.emplace_back("slow build (sanitizer or no optimisation)"); }
-        if (NEXUS_DIRTY) { found.emplace_back("uncommitted changes"); }
-        if (machine.on_battery) { found.emplace_back("on battery"); }
-        if (machine.low_power) { found.emplace_back("Low Power Mode on"); }
-        if (rounds < 15) { found.emplace_back("only " + std::to_string(rounds) + " rounds"); }
-        return found;
-    }
 
     // ------------------ MEASURING ------------------------------
 
@@ -204,29 +129,10 @@ namespace{
         return result;
     }
 
-    // Progress goes to the terminal only, on one line that overwrites itself, so it never ends up in a saved report
-    void show_progress(const char *text, std::size_t now, std::size_t total){
-        if (isatty(STDERR_FILENO) != 0) { std::fprintf(stderr, "\r\033[K%s %zu of %zu", text, now, total); }
-    }
-    void clear_progress(){
-        if (isatty(STDERR_FILENO) != 0) { std::fprintf(stderr, "\r\033[K"); }
-    }
-
-    void print_header(const Machine &machine, const std::vector<std::string> &found){
-        std::printf("\nNEXUS BENCHMARK    %s    commit %s\n", machine.cpu.c_str(), NEXUS_COMMIT);
-        if (found.empty()){
-            std::printf("Official run\n");
-            return;
-        }
-        std::printf("NOT OFFICIAL: ");
-        for (std::size_t i = 0; i < found.size(); ++i) { std::printf("%s%s", i == 0 ? "" : ", ", found[i].c_str()); }
-        std::printf("\n");
-    }
-
     // everything the short report leaves out
     void print_details(const std::vector<Result> &results, const Machine &machine, int rounds){
         const double ns = TickClock::ns_per_tick();
-        std::printf("---------------------------------------- DETAILS ----------------------------------------\n\n");
+        std::printf("%s\n", banner("DETAILS").c_str());
         std::printf("MACHINE\n");
         std::printf("  compiler  %s\n", __VERSION__);
         std::printf("  flags     %s\n", NEXUS_FLAGS);
@@ -255,15 +161,6 @@ namespace{
         }
         std::printf("\n  repeatable: the slowest message after taking each message's middle time over all rounds. Points at our code\n");
         std::printf("  worst seen: the slowest single measurement. Includes macOS interrupting us\n\n");
-    }
-
-    std::string json_escape(std::string_view text){
-        std::string escaped;
-        for (const char c : text){
-            if (c == '"' || c == '\\') { escaped += '\\'; }
-            escaped += c;
-        }
-        return escaped;
     }
 
     // Adds one line of JSON per scenario to the results file, so results from different days can be compared later. Returns false if that failed
@@ -337,10 +234,10 @@ int main(int argc, char **argv){
     }
 
     std::setvbuf(stdout, nullptr, _IOLBF, 0); // show every line immediately, also when the output goes to a file
-    ask_for_fast_core();
+    core::prefer_fast_core();
     const Machine machine = inspect_machine();
     const std::vector<std::string> found = problems(machine, rounds);
-    print_header(machine, found);
+    print_header("ENGINE", machine, found);
 
     // 1. prepare the orders and check the engine's answers, before any timing
     std::vector<Measurement> measurements;

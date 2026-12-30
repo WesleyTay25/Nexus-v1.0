@@ -131,6 +131,7 @@ if(NEXUS_BUILD_TESTS)
         tests/bench_test.cpp
         tests/pipeline_test.cpp
         tests/full_pipeline_test.cpp
+        tests/pipeline_bench_test.cpp
     )
     target_link_libraries(unit_tests PRIVATE Nexus_project GTest::gtest_main)
     gtest_discover_tests(unit_tests) # ctest runs each test in its own process, so one crash doesn't hide the rest
@@ -161,5 +162,11 @@ add_executable(bench bench/bench_main.cpp)
 add_dependencies(bench build_info) # the header must exist before bench is compiled
 target_include_directories(bench PRIVATE "${CMAKE_BINARY_DIR}/generated")
 target_link_libraries(bench PRIVATE Nexus_project)
+
+# the same for the multi-worker pipeline
+add_executable(pipeline_bench bench/pipeline_bench.cpp)
+add_dependencies(pipeline_bench build_info)
+target_include_directories(pipeline_bench PRIVATE "${CMAKE_BINARY_DIR}/generated")
+target_link_libraries(pipeline_bench PRIVATE Nexus_project)
 
 # cmake doesnt compile the code -> just a translator for a different tool to do the building work
