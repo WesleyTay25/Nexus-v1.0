@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -37,6 +38,56 @@ namespace {
     // is this address a multiple of alignment?
     bool is_aligned(const void *address, std::size_t alignment) {
         return reinterpret_cast<std::uintptr_t>(address) % alignment == 0;
+    }
+
+    // Takes every slot of a pool and returns the addresses from low to high
+    template <typename Pool>
+    std::vector<std::uintptr_t> sorted_slots(Pool &pool) {
+        std::vector<std::uintptr_t> addresses;
+        while (const void *slot = pool.allocate()) { addresses.push_back(reinterpret_cast<std::uintptr_t>(slot)); }
+        std::sort(addresses.begin(), addresses.end());
+        return addresses;
+    }
+
+    // Experiment 3. A packed pool puts orders exactly 96 bytes apart, without gaps and without overlap
+    TEST(MemoryPoolTest, PackedOrdersHaveNoGaps) {
+        using Pool = core::MemoryPool<matching::Order, 64, alignof(matching::Order)>;
+        static_assert(Pool::slot_size() == 96);
+        Pool pool;
+        const auto slots = sorted_slots(pool);
+        ASSERT_EQ(slots.size(), 64U);
+        for (std::size_t i = 1; i < slots.size(); ++i) { ASSERT_EQ(slots[i] - slots[i - 1], 96U); }
+    }
+
+    // Without the extra argument, a pool still gives every object its own cache line. The price levels use this
+    TEST(MemoryPoolTest, SlotsStartOnACacheLineByDefault) {
+        using Pool = core::MemoryPool<matching::Level, 64>;
+        static_assert(Pool::slot_size() == 128);
+        Pool pool;
+        const auto slots = sorted_slots(pool);
+        ASSERT_EQ(slots.size(), 64U);
+        for (const std::uintptr_t slot : slots) { ASSERT_EQ(slot % 128, 0U); }
+    }
+
+    // Neighbours in a packed pool share a cache line, so check that using one order never changes another
+    // Fills every slot, frees and refills every second one, and then checks all of them
+    TEST(MemoryPoolTest, PackedOrdersDontOverwriteEachOther) {
+        core::MemoryPool<matching::Order, 64, alignof(matching::Order)> pool;
+        std::vector<matching::Order *> orders;
+        const auto create = [&pool](core::OrderId id) {
+            matching::Order *order = std::construct_at(pool.allocate());
+            order->id = id; // the first field
+            order->parent_level = reinterpret_cast<matching::Level *>(id * 64); // the last field, only compared and never followed
+            return order;
+        };
+        for (core::OrderId id = 0; id < 64; ++id) { orders.push_back(create(id)); }
+        for (std::size_t i = 0; i < 64; i += 2) { pool.deallocate(orders[i]); }
+        for (std::size_t i = 0; i < 64; i += 2) { orders[i] = create(100 + i); }
+        for (std::size_t i = 0; i < 64; ++i) {
+            const core::OrderId expected = i % 2 == 0 ? 100 + i : i;
+            EXPECT_EQ(orders[i]->id, expected);
+            EXPECT_EQ(orders[i]->parent_level, reinterpret_cast<matching::Level *>(expected * 64));
+        }
     }
 
     // Guards fix 1.6. A freed node is the next one handed out, a different size never is

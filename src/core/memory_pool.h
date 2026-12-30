@@ -32,18 +32,21 @@ namespace Nexus::core{
     // If the compiler knows N in compile time, it can optimize the code better and inline the functions, such as bitwise operations instead of modulo operations.
     // It can also deal with for loops in parallel instead of sequentially, and unroll the loops to reduce the number of iterations and increase performance.
     // General rule: make as much as possible known in compile time
-    template <typename T, std::size_t N>
+    // SlotAlignment: every slot starts at a multiple of this. 128 gives each object its own cache line, alignof(T) packs them as closely as possible
+    template <typename T, std::size_t N, std::size_t SlotAlignment = 128U>
 
     class MemoryPool {
         static_assert(N > 0, "MemoryPool size must be greater than 0");
         static_assert(sizeof(T) >= sizeof(void*), "MemoryPool element size must be greater than or equal to pointer size for intrusive free list");
 
-        // Every slot starts at the beginning of a cache line (128 bytes on Apple Silicon, 64 bytes on x86 -> change to 64 there)
+        // By default every slot starts at the beginning of a cache line (128 bytes on Apple Silicon, 64 bytes on x86 -> change to 64 there)
         // Main purpose: prevent line straddling (an object starting in one cache line and ending in the next)
         // we must never give T less alignment than it requires, otherwise placing a T in the slot is undefined behaviour
-        struct alignas((alignof(T) > 128U) ? alignof(T) : 128U) Slot{
+        struct alignas((alignof(T) > SlotAlignment) ? alignof(T) : SlotAlignment) Slot{
             std::array<std::byte, sizeof(T)> storage{};
         };
+
+        static_assert(alignof(Slot) >= alignof(void*), "a free slot stores a pointer, so it must be aligned for one");
 
         struct FreeNode{
             FreeNode* next;
@@ -85,6 +88,9 @@ namespace Nexus::core{
         };
 
         [[nodiscard]] std::size_t in_use() const noexcept { return allocated_count; }
+
+        // how much memory one object takes up, including unused space
+        [[nodiscard]] static constexpr std::size_t slot_size() noexcept { return sizeof(Slot); }
 
         private:
         void initialise_free_list() noexcept {

@@ -17,7 +17,9 @@ namespace Nexus::matching{
     // IMPT: Take note on how the memory would be compacted and fit in a cache line
     // For a 64 byte cache line hardware like x86, this would matter a lot more because we would want to keep our "hot" fields within the first 64 bytes (first cache line)
     // So the ordering of field declaration/initilisation matters
-    struct alignas(64) Order{
+    // Experiment 3: no alignas, so an order takes 96 bytes instead of 128 and more of them fit in the cache
+    // The downside is that some orders now start in one cache line and end in the next
+    struct Order{
         core::OrderId id{0};
         core::Side side{core::Side::BUY};
         core::Price price{0}; // limit price, market price as no limit 
@@ -42,6 +44,6 @@ namespace Nexus::matching{
         };
     };
 
-    static_assert(sizeof(Order) <= 128, "Order should be compact enough for cache-friendly access");
+    static_assert(sizeof(Order) == 96, "Orders are packed next to each other, so every extra byte is paid for by all of them");
     static_assert(std::is_standard_layout_v<Order>); // ensures that compiler doesnt secretly add a vtable pointer
 };

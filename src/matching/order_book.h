@@ -889,7 +889,7 @@ namespace Nexus::matching{
         Level *best_bid_{nullptr};
         Level *best_ask_{nullptr};
 
-        core::MemoryPool<Order, OrderCapacity> order_pool_{};
+        core::MemoryPool<Order, OrderCapacity, alignof(Order)> order_pool_{}; // packed without gaps, because there can be hundreds of thousands
         core::MemoryPool<Level, LevelCapacity> level_pool_{};
 
         std::unique_ptr<core::OrderId[]> retired_ids_; // ring buffer of finished order IDs
