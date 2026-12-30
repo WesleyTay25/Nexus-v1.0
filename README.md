@@ -205,3 +205,9 @@ int main() {
 - A trader can trade with their own orders.
 - All symbols must be known at startup, and with the default sizes each book takes about 320 MB.
 - A single order that causes more than 262,144 events stops the program. The limit can be changed.
+
+## Credits
+
+Based on [Rivaan Ranawat's stock exchange](https://github.com/RivaanRanawat/stock_exchange).
+
+I built the first version of the matching engine by following [Part 1 of his series](https://www.youtube.com/watch?v=Yzkdjw7LorE). After that I found and fixed several bugs, wrote a test suite and benchmarks, added a multi-threaded pipeline and started running performance experiments.
