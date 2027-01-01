@@ -1140,7 +1140,13 @@ Apple M4 Pro, 31 December 2026. The [full report](docs/official-2026-12-31-0326.
   - In the latency runs, the bare engine's single thread also waits for the schedule and reads the clock. In the pipeline, other threads do that.
   - Close to a setup's limit, p99 jumps around because of stalls of up to a few milliseconds. They come at a different place in every run, so macOS pausing a thread is the likely cause.
   - With 2 workers, p99 is higher than with 1 or 4 workers at most rates. The cause is unknown.
-- The report of 30 December shows commit `ca5b5e7`. The git history was cleaned up afterwards, which changed the IDs: the same code is now commit `673c06c`.
+- The reports and screenshots show older commit IDs. The git history was cleaned up afterwards, which changed the IDs but not the code:
+
+| Official report | Commit it shows | Same code today |
+|---|---|---|
+| 30 December | `ca5b5e7` | `df4fb67` |
+| 31 December, experiment 2 | `d5dc15c` | `c13a6a6` |
+| 31 December, experiment 3 | `86b39ce` | `65facc9` |
 
 ### 15.10 How correctness is tested
 

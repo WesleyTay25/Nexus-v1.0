@@ -70,7 +70,7 @@ The timings fit the suspicion, but `drift` was built to show this effect, so I a
 - **Adding and cancelling in general.** `drift-0` sends the same kind of messages and takes only 39.2 ns.
 - **Emptying a price level, by itself.** `sweep` empties up to 100 levels with one order, and its cost per level stays around 30 ns (28.5 ns for 10 levels, 31.5 ns for 100).
 
-**The code responsible.** In commit `d2ef73f` (shown as `4226ba7` in the screenshots, because the git history was cleaned up later), `first_active_level` finds the next best price. It starts at the top of the map and skips the empty entries one at a time:
+**The code responsible.** In commit `68ab05e` (shown as `4226ba7` in the screenshots, because the git history was cleaned up later), `first_active_level` finds the next best price. It starts at the top of the map and skips the empty entries one at a time:
 
 ```cpp
 for (const auto &[price, level] : levels){
